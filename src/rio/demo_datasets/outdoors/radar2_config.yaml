@@ -1,0 +1,23 @@
+## Topics
+topic_imu: "/imu_filtered"
+topic_baro_altimeter: "/sensor_platform/baro"
+topic_radar_trigger: "/radar2/trigger"
+topic_radar_scan: "/radar2/scan"
+
+## Extrinsic calibration of body frame to radar frame
+# translation of radar frame expressed in body frame
+l_b_r_x: 0.00000
+l_b_r_y: 1.63000
+l_b_r_z: 0.13750
+
+# rotation radar frame to body frame
+q_b_r_x: 0.000000000
+q_b_r_y: 0.000000000
+q_b_r_z: 0.000000000
+q_b_r_w: 1.000000000
+
+# length of each radar frame (="exposure time" of radar scan) in milliseconds
+radar_frame_ms: 18.5
+
+# nominal radar rate
+radar_rate: 10

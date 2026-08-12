@@ -1,0 +1,23 @@
+# catkin / ROS build products (regenerable)
+build/
+devel/
+install/
+logs/
+.catkin_tools/
+.catkin_workspace
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Run outputs
+*.bag.active
+PCD_Radar/
+run_results*/

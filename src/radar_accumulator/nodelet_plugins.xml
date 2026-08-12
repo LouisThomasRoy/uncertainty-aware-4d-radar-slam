@@ -1,0 +1,36 @@
+<library path="lib/libradar_accumulator_nodelets">
+
+  <class name="radar_accumulator/RadarFormatConverterNodelet"
+         type="radar_accumulator::RadarFormatConverterNodelet"
+         base_class_type="nodelet::Nodelet">
+    <description>
+      Converts raw radar PointCloud2 (x, y, z, velocity, cross_section) to
+      x_rio format (snr_db, v_doppler_mps, noise_db) and publishes
+      /radarN/scan + /radarN/trigger for each configured radar.
+    </description>
+  </class>
+
+  <class name="radar_accumulator/OnlineRadarAccumulatorNodelet"
+         type="radar_accumulator::OnlineRadarAccumulatorNodelet"
+         base_class_type="nodelet::Nodelet">
+    <description>
+      Online sliding-window radar accumulator.  Subscribes to raw radar
+      PointCloud2 topics and an odometry source (x_rio, scan-matching, or
+      CI-fused combination), motion-compensates all points into the current
+      body frame, propagates per-point SE(3) trajectory covariance via the
+      Adjoint formula, and publishes an accumulated PointCloud2 with
+      cov_xx..cov_zz fields.
+    </description>
+  </class>
+
+  <class name="radar_accumulator/PointCloud2ToPointCloudNodelet"
+         type="radar_accumulator::PointCloud2ToPointCloudNodelet"
+         base_class_type="nodelet::Nodelet">
+    <description>
+      Converts an accumulated PointCloud2 (with cov_xx..cov_zz fields) to
+      the legacy sensor_msgs/PointCloud format expected by 4DRadarSLAM's
+      PreprocessingNodelet, preserving all covariance channels.
+    </description>
+  </class>
+
+</library>

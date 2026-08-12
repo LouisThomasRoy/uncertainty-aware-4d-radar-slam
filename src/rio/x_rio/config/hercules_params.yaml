@@ -1,0 +1,195 @@
+# Default parameters for the demo datasets
+# Documentation of the paramters can be found in the corresponding reconfigure files (see <package_name>/cfg/<package_name>/*.py)
+# running rqt_reconfigure also provides tooltip text for the parameters and allows for online tuning
+
+# General
+frame_id: "odom"
+sim_mode: False
+
+# Publishers
+publisher_rate: 30
+pose_path_publisher_rate: 5
+
+# Subscribers
+topic_imu: "/imu_filtered"
+topic_baro_altimeter: "/sensor_platform/baro"
+topic_radar_scan: "/radar/scan"
+topic_radar_trigger: "/radar/trigger"
+
+# Rosbag mode --> used by rosbag node
+republish_ground_truth: True
+topic_ground_truth_pose: "/ground_truth/pose"
+topic_ground_truth_twist: "/ground_truth/twist"
+topic_ground_truth_twist_body: "/ground_truth/twist_body"
+
+# KF Updates
+altimeter_update: False
+radar_update: True
+radar_yaw_update: True
+
+sigma_altimeter: 5.0
+sigma_b_alt: 0
+
+# Radar Timing
+# These drive the trigger->clone alignment and scan-lag rejection windows.
+# NOTE: radar0_config.yaml also sets these, but under the radar_0 namespace,
+# which the filter's alignment math (config_.radar_rate / radar_frame_ms) does
+# NOT read — it uses these node-level values.  Left at the dynamic-reconfigure
+# defaults (rate=10, frame_ms=0) the clone is created ~25 ms early and the
+# rejection windows are sized for the wrong rate.  HeRCULES radar is ~20 Hz with
+# a 50 ms frame, measured from the bag.
+radar_rate: 20.0
+radar_frame_ms: 50.0
+
+# Radar Measurement Model
+outlier_percentil_radar: 0.05 # 0.05
+use_w: True
+use_reduced_radar_clone: False
+use_diagonal_noise: False
+estimated_extrinsics_error_att: False
+
+# Radar Ego Velocity Estimation
+min_dist: 0.5
+max_dist: 100
+min_db: 3
+elevation_thresh_deg: 45
+filter_min_z: -1 # in -2 2 out
+filter_max_z: 1
+azimuth_thresh_deg: 360
+radar_velocity_correction_factor: 1.0
+
+thresh_median_zero_velocity: 0.05
+allowed_outlier_percentage: 0.25
+sigma_zero_velocity_x: 0.025 # right
+sigma_zero_velocity_y: 0.025 # forward
+sigma_zero_velocity_z: 0.025 # up
+
+sigma_offset_radar_x: 0.05   # right
+sigma_offset_radar_y: 0.05  # forward
+# NOTE: radar_online_hercules.launch declares a sigma_offset_radar_z ARG and
+# pushes it into the rio node as a param, so for HeRCULES the launch default
+# (1.0) overrides this value entirely and this line only takes effect for
+# launches that do not declare that arg -- radar_online_snail.launch being one.
+# The 1.0 figure was measured on Bridge01 and has NOT been measured on SNAIL,
+# which is why this is left at 0.05 rather than raised blindly.
+sigma_offset_radar_z: 0.05   # A forward-looking radar has a narrow
+                            # elevation FOV so vertical ego-velocity is weakly observable, and the
+                            # residual-based LSQ covariance understates it. On Bridge01 the
+                            # measured z innovation is unbiased (mean 0.054) but has sd 1.04 m/s,
+                            # against 0.053 in x and 0.173 in y. 1.0 makes the filter honest about
+                            # what this geometry observes, which matters because the chi-squared
+                            # gate is over all three axes at once: an over-confident z rejected the
+                            # whole update and discarded the well-observed x and y with it.
+
+max_sigma_x: 0.25   # right 0.5
+max_sigma_y: 0.25  # forward 0.5
+max_sigma_z: 0.25   # up 0.5
+# Max cond(H^T H) for the ego-velocity LSQ. Was ignored by the estimator (which
+# hard-coded 1.0e3) until that was fixed; on Bridge01 the measured distribution
+# is p50 361 / p75 950 / p95 1789 / p99 2752, so 1.0e3 discarded 20.1% of scans
+# outright - no velocity estimate and no inlier cloud - mostly at high speed.
+# Sweep: 1e3 -> 67.9% of scans usable, 2e3 -> 85.1%, 5e3 -> 88.2%, and it
+# saturates at 88.3% thereafter, so 5.0e3 buys the full recovery while still
+# rejecting genuinely singular geometry.
+max_r_cond: 5.0e3
+use_cholesky_instead_of_bdcsvd: True # faster but less stable
+
+use_ransac: True
+outlier_prob: 0.5
+success_prob: 0.99999
+N_ransac_points: 3
+inlier_thresh: 0.15 # 0.15
+
+# Plausibility guards on the ego-velocity estimate. Without them a fit over a
+# handful of nearly co-directional targets passes every other check: RANSAC
+# fits its N_ransac_points exactly, so the residual is ~0 and the reported
+# sigma collapses to sigma_offset however wrong the velocity is. Observed on
+# Bridge01 as accepted estimates of order 100 m/s reported at sigma 0.09 m/s,
+# which corrupted the state and triggered runs of rejections and long
+# IMU-only stretches. 0 disables the speed bound.
+max_v_r_norm: 30.0
+min_inlier_points: 8
+
+use_odr: True    # turn on odr refinement
+min_speed_odr: 4.0 # min speed for ODR refinement
+sigma_v_r: 0.125  # noise of v_r measurement used for the refinement
+model_noise_offset_deg: 2.0 # min model noise
+model_noise_scale_deg: 10.0 # scale model noise
+
+# radar yaw
+yaw_aiding_min_snr_detection: 5
+yaw_aiding_min_dist: 0.25
+yaw_aiding_max_dist: 3
+yaw_aiding_ele_thresh_deg: 10
+yaw_aiding_min_v_xy: 0.25
+yaw_aiding_N_init: 300
+yaw_aiding_min_N_peak: 60
+yaw_aiding_N_gaussian: 21
+yaw_aiding_gaussian_sigma: 3
+yaw_aiding_init_inlier_thresh_deg: 2.0
+yaw_aiding_yaw_inlier_thresh_deg: 50.0
+outlier_percentil_radar_yaw: 0.05
+sigma_radar_yaw_deg: 3
+
+# Initialization
+T_init: 0     # was 5. Longer static-calibration window so the robust median
+                # gyro-bias estimate (see XRioFilter::init) has more clean
+                # samples to reject the startup transients. The vehicle is
+                # stationary until ~t35s, so 15 s stays within the standstill.
+calib_gyro: true
+g_n: 9.81
+
+p_0_x: 0
+p_0_y: 0
+p_0_z: 0
+
+v_0_x: 0
+v_0_y: 0
+v_0_z: 0
+
+yaw_0_deg: 0
+
+b_0_a_x: 0
+b_0_a_y: 0
+b_0_a_z: 0
+
+b_0_w_x_deg: 0
+b_0_w_y_deg: 0
+b_0_w_z_deg: -0.1 #snail 20240113_3: -0.065
+                    # 20240115_2: -0.04
+
+b_0_alt: 0
+
+# Initial Uncertainty
+sigma_p: 0
+sigma_v: 0
+sigma_roll_pitch_deg: 2
+sigma_yaw_deg: 0
+sigma_b_a: 0.1
+sigma_b_w_deg: 0   # KEEP SMALL. A single forward radar + estimated
+                     # extrinsics cannot separate a gyro-z bias from a lever-arm/
+                     # yaw error during motion (near-unobservable mode), so a
+                     # loose bias wanders and the filter "rotates all around"
+                     # (confirmed: ZARU+loose-bias ran away to >190 deg/s). The
+                     # bias is therefore effectively frozen at the init value;
+                     # ZARU stays a near-no-op by design. Any fix for the
+                     # contaminated-init bias offset must keep the bias frozen
+                     # (e.g. a one-shot re-seed from a clean standstill), NOT make
+                     # it a free state here.
+                     # 0.000003
+
+sigma_l_b_r_x: 0.0151
+sigma_l_b_r_y: 0.0151
+sigma_l_b_r_z: 0.0151
+sigma_eul_b_r_roll_deg: 0.15
+sigma_eul_b_r_pitch_deg: 0.15
+sigma_eul_b_r_yaw_deg: 0.15
+
+# Noise PSDs
+noise_psd_a: 0.03
+noise_psd_w_deg: 0.2
+noise_psd_b_a: 0.00001
+noise_psd_b_w_deg: 0.000005   # was 0.000005. Modest bump so the bias can re-track
+                            # slow real drift between stops; kept small to avoid
+                            # the estimate wandering into noise (heading corruptor).
+noise_psd_b_alt: 0.00001

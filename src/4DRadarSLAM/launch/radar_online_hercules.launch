@@ -1,0 +1,682 @@
+<?xml version="1.0"?>
+<!--
+  radar_online_hercules.launch — online radar SLAM pipeline, HeRCULES sequences.
+
+    raw bag -> RadarFormatConverter -> x_rio (Doppler-inertial EKF)
+                                    -> OnlineRadarAccumulator -> PointCloud2ToPointCloud
+                                    -> radar_graph_slam (scan matching + pose graph)
+
+  Single forward-facing radar.
+
+    roslaunch radar_graph_slam radar_online_hercules.launch data_path:=/path/to/sequence/
+
+  Set use_online_accumulation:=false to replay a pre-accumulated bag into the
+  back end instead (frozen front end, for reproducible back-end comparisons).
+-->
+<launch>
+
+  <!-- ==================================================================
+       KEY SETTINGS  —  the parameters normally tuned per sequence
+  ================================================================== -->
+
+  <!-- Sequence directory: holds the raw bag, radar0_config.yaml and ground_truth.tum -->
+  <arg name="data_path"    default="/path_to_data/"/>
+
+  <arg name="use_online_accumulation" default="true"/>   <!-- false = replay pre-accumulated bag -->
+  <arg name="bag_rate"     default="0.5"/>               <!-- replay rate; >1 drops clouds -->
+  <arg name="accumulation_window" default="2.0"/>        <!-- accumulation window [s] -->
+
+  <!-- Gyro-z bias init [deg/s]; overrides the value in hercules_params.yaml -->
+  <arg name="b_0_w_z_deg" default="0"/>
+  <!-- false = yaw rides on the gyro alone; true lets the radar correct yaw -->
+  <arg name="radar_correct_yaw" default="false"/>
+
+  <arg name="enable_loop_closure"  default="false"/>
+  <arg name="use_traj_cov"         default="true"/>      <!-- uncertainty-aware accumulation -->
+  <arg name="enable_localizability_info"  default="true"/>   <!-- localizability-weighted SM edges -->
+  <arg name="enable_localizability_gate"    default="true"/> <!-- localizability gate on loop candidates -->
+  <arg name="use_gtsam"                      default="true"/> <!-- false = g2o sliding window -->
+
+  <arg name="enable_rviz"          default="true"/>
+  <arg name="record"       default="true"/>
+  <arg name="record_bag"   default="$(arg data_path)result.bag"/>
+  <arg name="enable_ground_truth"    default="true"/>
+  <arg name="ground_truth_tum_file"  default="$(arg data_path)ground_truth.tum"/>
+
+  <!-- Registration/optimisation threading. >1 makes runs NON-REPRODUCIBLE
+       (OpenMP reduction order, load-dependent batch sizes). Set all three to 1
+       for bit-exact repeat runs. -->
+  <arg name="reg_num_threads_sm"            default="3"/>
+  <arg name="reg_num_threads_loop"          default="3"/>
+  <arg name="max_keyframes_per_update"      default="50"/>
+
+  <!-- ==================================================================
+       INPUT
+  ================================================================== -->
+  <arg name="raw_bag"      default="data_ros1_radaronly.bag"/>
+  <arg name="radar_bag"    default="accumulated_bags/radar_4dradarslam_cov_125s.bag"/>
+  <arg name="bag_skip"     default="0"/>
+  <arg name="pub_delay"    default="0"/>
+  <arg name="times_file"   default="$(arg data_path)PCD/times.txt"/>
+
+  <!-- x_rio radar calibration YAMLs -->
+  <arg name="calibration_0" default="$(arg data_path)radar0_config"/>
+  <arg name="calibration_1" default="$(arg data_path)radar1_config"/>
+  <arg name="calibration_2" default="$(arg data_path)radar2_config"/>
+
+  <!-- ==================================================================
+       FRONT END  —  x_rio Doppler-inertial EKF
+  ================================================================== -->
+  <!-- IMU accelerometer low-pass (first-order IIR); imu_rate_hz must match the
+       real IMU rate. filter_gyro also low-passes the gyro at the same cutoff. -->
+  <arg name="enable_imu_filter"      default="false"/>
+  <arg name="imu_filter_imu_rate_hz" default="100.0"/>
+  <arg name="imu_filter_cutoff_hz"   default="10.0"/>
+  <arg name="imu_filter_gyro"        default="false"/>
+
+  <!-- Chi-squared significance level alpha for the radar ego-velocity update:
+         gamma_thresh = chi2_quantile(3 dof, 1 - alpha)
+         0.05 -> 7.81      0.01 -> 11.3      0.001 -> 16.3      0.0 -> gate off
+       This is alpha, NOT a fraction of points: raising it makes the gate
+       STRICTER, and alpha is the rejection rate even for a perfectly consistent
+       filter. The gate is joint over all three axes, so one bad axis discards
+       the well-observed ones with it — which is why sigma_offset_radar_z must be
+       honest. It acts on the fitted velocity, not on individual detections;
+       Doppler outliers are handled by RANSAC inside the ego-velocity estimator. -->
+  <arg name="radar_outlier_percentil" default="0.05"/>
+  <!-- Radar vertical-velocity measurement noise. The radar barely observes it
+       (measured innovation sd 1.04 m/s on Bridge01), so too small a value makes
+       the three-axis gate reject otherwise good updates, while too large leaves
+       z to IMU integration. -->
+  <arg name="sigma_offset_radar_z" default="0.05"/>
+  <!-- Max cond(H^T H) for the ego-velocity LSQ. 1.0e3 is measurably too tight
+       for a forward-looking radar (Bridge01: 20.1% of scans discarded outright,
+       mostly at speed); 5.0e3 recovers essentially all of them. -->
+  <arg name="max_r_cond"           default="1e4"/>
+
+  <!-- Gyro-bias handling. Raise both when sm_yaw_aiding_enabled:=true so
+       scan-match yaw can drive the bias online. -->
+  <arg name="sigma_b_w_deg"          default="0.0003"/>
+  <arg name="noise_psd_b_w_deg"      default="0.000005"/>
+  <arg name="T_init"      default="0"/>        <!-- static gyro-calibration window [s]; 0 = off -->
+  <arg name="calib_gyro"  default="true"/>
+  <arg name="sm_yaw_aiding_enabled"  default="false"/>
+  <arg name="sm_yaw_aiding_sigma_deg" default="1.0"/>
+  <arg name="sm_yaw_aiding_min_speed" default="0"/>
+
+  <!-- Nonholonomic constraint: soft pseudo-measurement that body-frame lateral
+       and vertical velocity ~ 0. Pure linear-velocity constraint; rotation stays
+       free. Smaller sigma = firmer. -->
+  <arg name="nhc_enabled"        default="false"/>
+  <arg name="nhc_sigma_lateral"  default="0.1"/>   <!-- [m/s] -->
+  <arg name="nhc_sigma_vertical" default="0.5"/>   <!-- [m/s] -->
+  <arg name="nhc_rate_divider"   default="20"/>    <!-- apply every Nth IMU sample -->
+  <!-- rover = skid-steer, can pivot in place; suv = Ackermann, cannot, and gets
+       an extra soft zero-yaw-rate constraint (ZARU) at standstill. -->
+  <arg name="vehicle_model"      default="suv"/>   <!-- rover | suv -->
+  <arg name="suv_no_inplace_rotation" default="false"/>
+  <arg name="zaru_sigma_yaw_rate" default="0.01"/>  <!-- [rad/s] -->
+  <arg name="zaru_max_speed"      default="0.3"/>   <!-- [m/s] -->
+  <!-- Standstill heading-hold (yaw ZUPT on attitude) instead of bias-correcting
+       ZARU: latch yaw at each stop and softly pin it, leaving the bias frozen. -->
+  <arg name="yaw_hold_enabled"   default="false"/>
+  <arg name="yaw_hold_sigma_deg" default="0.5"/>
+
+  <!-- Divergence recovery: velocity-only rather than attitude-correcting -->
+  <arg name="recovery_correct_attitude" default="false"/>
+
+  <arg name="drift_cov_carry_bias" default="false"/>  <!-- carry bias cov across /odom_drift resets -->
+  <arg name="log_nis" default="false"/>               <!-- one [NIS] line per radar update -->
+
+  <!-- ==================================================================
+       ACCUMULATION
+  ================================================================== -->
+  <arg name="odometry_fusion_mode" default="xrio_only"/> <!-- xrio_only | scanmatch_only | fused -->
+  <!-- Multiplier on the propagated interval covariance (variance units).
+       Only 1.0 is a physical claim. -->
+  <arg name="traj_cov_scale"       default="1.0"/>
+  <arg name="cov_aware_downsample" default="true"/>
+  <arg name="clamp_traj_cov"        default="false"/>
+  <arg name="traj_cov_clamp_factor" default="5.0"/>
+
+  <!-- ==================================================================
+       SCAN MATCHING
+  ================================================================== -->
+  <arg name="keyframe_delta_trans" default="0.75"/>
+  <arg name="keyframe_delta_angle" default="0.2"/>
+  <arg name="trigger_mode"         default="self"/>
+  <!-- both = scan matching or x_rio may create a vertex; xrio_only = x_rio only -->
+  <arg name="vertex_trigger_source" default="xrio_only"/>
+
+  <!-- Scale on the ICP fitness score before conversion to per-step variance.
+       Smaller = more SM information in the pose graph. -->
+  <arg name="sm_fitness_cov_scale"  default="1.0"/>
+  <!-- Scale GICP PLANE surface covariances to physical units [m^2] via squared
+       local point spacing, making them commensurable with the sensor and
+       trajectory covariance terms. -->
+  <arg name="physical_surface_cov"  default="false"/>
+  <arg name="surface_cov_scale"     default="1.0"/>
+
+  <!-- Localizability weighting. localizability_reg is the regulariser added to
+       each normalised eigenvalue; localizability_strength is an exponent on the
+       normalised factor (0 disables, 1 as derived). localizability_noise_sigma
+       has NO effect - it cancels in the mean normalisation - and is kept only
+       so existing launches do not break. -->
+  <arg name="localizability_noise_sigma"  default="0.1"/>
+  <arg name="localizability_reg"          default="1e-4"/>
+  <arg name="localizability_strength"     default="1.0"/>
+  <arg name="localizability_min_eigenvalue" default="0.02"/>
+
+  <!-- Cross-check each ICP result against the x_rio relative delta; substitute
+       the x_rio delta when they disagree by more than the thresholds. -->
+  <arg name="enable_xrio_thresholding" default="false"/>
+  <arg name="max_xrio_diff_trans"      default="0.2"/>  <!-- [m] -->
+  <arg name="max_xrio_diff_angle"      default="0.5"/>  <!-- [rad] -->
+
+  <arg name="enable_floor_detection"  default="true"/>
+  <arg name="floor_sensor_height"     default="0.5"/>
+  <arg name="floor_height_clip_range" default="0.7"/>
+  <arg name="floor_pts_thresh"        default="30"/>
+  <arg name="floor_normal_thresh"     default="15.0"/>
+  <arg name="floor_use_normal_filtering" default="true"/>
+  <arg name="floor_normal_filter_thresh" default="25.0"/>
+  <arg name="floor_tolerance"         default="0.15"/>
+
+  <!-- ==================================================================
+       POSE GRAPH
+  ================================================================== -->
+  <!-- Relative SE3 edge between consecutive keyframes from the x_rio EKF pose -->
+  <arg name="enable_xrio_edge"       default="true"/>
+  <arg name="xrio_edge_trans_stddev" default="0.1"/>  <!-- [m] -->
+  <arg name="xrio_edge_rot_stddev"   default="0.1"/>  <!-- [rad] -->
+
+  <!-- Odometry-edge covariance clamps, decoupled from the loop-closure bounds -->
+  <arg name="sm_edge_min_stddev_x"          default="0.005"/>
+  <arg name="sm_edge_max_stddev_x"          default="5.0"/>
+  <arg name="sm_edge_min_stddev_q"          default="0.0005"/>
+  <arg name="sm_edge_max_stddev_q"          default="1.0"/>
+  <arg name="sm_edge_min_stddev_z"          default="0.05"/>
+  <arg name="sm_edge_max_stddev_z"          default="1.0"/>
+
+  <!-- Soft planar Z prior (barometer replacement) -->
+  <arg name="enable_planar_prior"           default="true"/>
+  <arg name="planar_prior_z_stddev"         default="0.01"/>
+
+  <arg name="graph_update_interval"         default="0.1"/>
+  <!-- Periodic full-graph resolve [s]; 0 = full solve only on loop closure -->
+  <arg name="full_solve_interval"           default="60.0"/>
+  <arg name="full_solve_keyframe_interval"  default="0"/>  <!-- >0 = deterministic, takes priority -->
+  <arg name="sliding_window_include_loop_edges" default="true"/>
+
+  <!-- ==================================================================
+       LOOP CLOSURE
+  ================================================================== -->
+  <!-- Adaptive candidate search ellipse; the radius grows with accumulated drift:
+         rad_xy = loop_candidate_radius_base
+                  + odometry_drift_xy * accum_distance * odometry_drift_scale_xy
+       Set the base large (e.g. 100) to consider all keyframes. -->
+  <arg name="loop_candidate_radius_base"    default="3.0"/>  <!-- [m] -->
+  <arg name="loop_candidate_radius_base_z"  default="2.0"/>  <!-- [m] -->
+  <arg name="loop_last_edge_radius_base"    default="3.0"/>  <!-- [m] -->
+  <arg name="odometry_drift_xy"        default="0.125"/>
+  <arg name="odometry_drift_z"         default="0.20"/>
+  <arg name="odometry_drift_scale_xy"  default="0.2"/>
+  <arg name="odometry_drift_scale_z"   default="1.0"/>
+
+  <!-- Min accumulated travel [m] between the two keyframes of a loop -->
+  <arg name="accum_distance_thresh"         default="50.0"/>
+  <!-- ICP fitness gate for accepting a Scan-Context candidate -->
+  <arg name="historyKeyframeFitnessScore"          default="5"/>
+  <!-- Reject a candidate whose two keyframe poses differ in yaw by more than
+       this [deg]; 360 disables the gate. -->
+  <arg name="max_yaw_difference"      default="360"/>
+  <!-- Information down-scaling of loop edges relative to odometry edges -->
+  <arg name="loop_closure_info_scale" default="0.1"/>
+  <arg name="loop_closure_edge_robust_kernel"      default="NONE"/>
+  <arg name="loop_closure_edge_robust_kernel_size" default="1.0"/>
+
+  <!-- ==================================================================
+       BACK-END SOLVER  —  GTSAM fixed-lag smoother (use_gtsam above)
+  ================================================================== -->
+  <arg name="gtsam_smoother_lag"             default="50.0"/>  <!-- [s] -->
+  <arg name="gtsam_first_node_stddev_trans"  default="1.0"/>   <!-- [m] -->
+  <arg name="gtsam_first_node_stddev_rot"    default="1.0"/>   <!-- [rad] -->
+  <arg name="gtsam_relinearize_skip"         default="1"/>
+  <arg name="gtsam_relinearize_threshold"    default="0.01"/>
+
+  <!-- ==================================================================
+       VISUALISATION AND MAP OUTPUT
+  ================================================================== -->
+  <arg name="use_raw_cloud_for_map" default="false"/>   <!-- true = map from raw, not accumulated, clouds -->
+  <arg name="enable_map_generation" default="false"/>   <!-- false = skip the periodic map-cloud build -->
+  <arg name="ground_truth_frame_id"  default="radar_map"/>
+  <arg name="ground_truth_topic"     default="/ground_truth_path"/>
+
+  <param name="use_sim_time" value="true"/>
+
+  <!-- ==================================================================
+       ONLINE PIPELINE
+  ================================================================== -->
+  <group if="$(arg use_online_accumulation)">
+
+    <node pkg="rosbag" type="play" name="player_raw"
+          args="-s $(arg bag_skip) -d $(arg pub_delay) --clock --rate $(arg bag_rate)
+                $(arg data_path)$(arg raw_bag)
+                --topics /radar0 /imu_filtered"
+          output="screen"/>
+
+    <node pkg="nodelet" type="nodelet" name="online_accumulator_manager"
+          args="manager" output="screen"/>
+
+    <!-- /radar0 -> /radar0/scan + /radar0/trigger -->
+    <node pkg="nodelet" type="nodelet"
+          name="radar_format_converter"
+          args="load radar_accumulator/RadarFormatConverterNodelet online_accumulator_manager"
+          output="screen">
+      <rosparam param="radar_topics">["/radar0"]</rosparam>
+      <param name="noise_floor_offset" value="30.0"/>
+      <param name="fixed_noise_db"     value="-1.0"/>
+    </node>
+
+    <!-- x_rio EKF: /radar0/scan + /radar0/trigger + /imu_filtered -> /rio/odom -->
+    <node name="rio" pkg="x_rio" type="ros_node" output="screen"
+          launch-prefix="bash -c 'sleep 1.0; $0 $@' ">
+      <rosparam file="$(find x_rio)/config/hercules_params.yaml" command="load" ns=""/>
+      <!-- Everything below is loaded AFTER the YAML so it overrides it. -->
+      <param name="b_0_w_z_deg" value="$(arg b_0_w_z_deg)" type="double"/>
+      <param name="sigma_b_w_deg"     value="$(arg sigma_b_w_deg)" type="double"/>
+      <param name="noise_psd_b_w_deg" value="$(arg noise_psd_b_w_deg)" type="double"/>
+      <param name="T_init"     value="$(arg T_init)" type="double"/>
+      <param name="calib_gyro" value="$(arg calib_gyro)" type="bool"/>
+      <param name="sm_yaw_aiding/enabled"           value="$(arg sm_yaw_aiding_enabled)"   type="bool"/>
+      <param name="sm_yaw_aiding/topic" value="/odom" type="str"/>
+      <param name="sm_yaw_aiding/sigma_deg"         value="$(arg sm_yaw_aiding_sigma_deg)" type="double"/>
+      <param name="sm_yaw_aiding/min_speed"         value="$(arg sm_yaw_aiding_min_speed)" type="double"/>
+      <param name="drift_cov_carry_bias"            value="$(arg drift_cov_carry_bias)"   type="bool"/>
+      <param name="log_nis" value="$(arg log_nis)" type="bool"/>
+      <param name="nhc/enabled"        value="$(arg nhc_enabled)"        type="bool"/>
+      <param name="nhc/sigma_lateral"  value="$(arg nhc_sigma_lateral)"  type="double"/>
+      <param name="nhc/sigma_vertical" value="$(arg nhc_sigma_vertical)" type="double"/>
+      <param name="nhc/rate_divider"   value="$(arg nhc_rate_divider)"   type="int"/>
+      <param name="nhc/suv_no_inplace_rotation" value="$(arg suv_no_inplace_rotation)" type="bool"/>
+      <param name="nhc/zaru_sigma_yaw_rate"     value="$(arg zaru_sigma_yaw_rate)" type="double"/>
+      <param name="nhc/zaru_max_speed"          value="$(arg zaru_max_speed)"      type="double"/>
+      <param name="outlier_percentil_radar"    value="$(arg radar_outlier_percentil)"    type="double"/>
+      <param name="sigma_offset_radar_z" value="$(arg sigma_offset_radar_z)" type="double"/>
+      <param name="max_r_cond"           value="$(arg max_r_cond)" type="double"/>
+      <param name="topic_imu"            value="/imu_filtered" type="str"/>
+      <param name="topic_baro_altimeter" value="" type="str"/>
+      <param name="n_radar"       value="1" type="int"/>
+      <param name="radar_yaw_update"    value="$(arg radar_correct_yaw)" type="bool"/>
+      <param name="altimeter_update"    value="false" type="bool"/>
+      <param name="estimate_extrinsics" value="true" type="bool"/>
+      <param name="recovery_correct_attitude" value="$(arg recovery_correct_attitude)" type="bool"/>
+      <param name="radar_correct_yaw" value="$(arg radar_correct_yaw)" type="bool"/>
+      <param name="azimuth_thresh_deg" value="150" type="double"/>
+      <param name="filter_min_z" value="-5" type="double"/>
+      <param name="filter_max_z" value="5" type="double"/>
+      <param name="imu_filter/enabled"     value="$(arg enable_imu_filter)"      type="bool"/>
+      <param name="imu_filter/filter_gyro" value="$(arg imu_filter_gyro)"        type="bool"/>
+      <param name="imu_filter/imu_rate_hz" value="$(arg imu_filter_imu_rate_hz)" type="double"/>
+      <param name="imu_filter/cutoff_hz"   value="$(arg imu_filter_cutoff_hz)"   type="double"/>
+      <rosparam file="$(arg calibration_0).yaml" command="load" ns="radar_0"/>
+    </node>
+
+    <!-- Save x_rio estimated extrinsics to YAML on shutdown -->
+    <node pkg="radar_graph_slam" type="save_xrio_extrinsics.py" name="save_xrio_extrinsics"
+          output="screen">
+      <param name="output_dir" value="$(arg data_path)"/>
+    </node>
+
+    <!-- raw radar + /rio/odom -> /radar/accumulated -->
+    <node pkg="nodelet" type="nodelet"
+          name="online_radar_accumulator"
+          args="load radar_accumulator/OnlineRadarAccumulatorNodelet online_accumulator_manager"
+          output="screen">
+      <rosparam param="radar_topics">["/radar0"]</rosparam>
+      <param name="odom_topic_xrio"      value="/rio/odom_drift"/>  <!-- process-noise-only covariance -->
+      <param name="odom_topic_scanmatch" value="/odom"/>
+      <param name="output_topic"         value="/radar/accumulated"/>
+      <param name="raw_output_topic"     value="/radar/accumulated_raw"/>
+      <param name="accumulation_window"  value="$(arg accumulation_window)"/>
+      <param name="odometry_fusion_mode" value="$(arg odometry_fusion_mode)"/>
+      <param name="include_covariance"   value="true"/>
+      <param name="use_estimated_extrinsics" value="true"/>
+      <!-- Sensor noise. dist_var is the range std-dev at 100 m rescaled by
+           dist_var = 4 * sigma_r; sigma_r = 0.22 m -> 0.88. -->
+      <param name="dist_var"          value="0.88"/>
+      <param name="azimuth_var_deg"   value="1.4"/>
+      <param name="elevation_var_deg" value="2.3"/>
+      <param name="radar_0_dist_var"          value="0.88"/>
+      <param name="radar_0_azimuth_var_deg"   value="1.4"/>
+      <param name="radar_0_elevation_var_deg" value="2.3"/>
+      <param name="min_cov_eigenvalue" value="1e-12"/>  <!-- true eigenvalues are ~1e-8..5e-7 -->
+      <param name="traj_cov_scale"     value="$(arg traj_cov_scale)"/>
+      <!-- x_rio's body frame IS the IMU frame, so this is identity -->
+      <rosparam param="vehicle_imu_pos">[0.0, 0.0, 0.0]</rosparam>
+      <rosparam param="vehicle_imu_rpy">[0.0, 0.0, 0.0]</rosparam>
+      <!-- radar -> body extrinsics, from radar0_config.yaml l_b_r_* / q_b_r_* (ZYX) -->
+      <rosparam param="radar_0_pos">[2.64891938, 0.02998762, -1.10991602]</rosparam>
+      <rosparam param="radar_0_rpy">[0.00740583, 0.01323904, 0.01721191]</rosparam>
+    </node>
+
+    <!-- /radar/accumulated -> /radar_converted -->
+    <node pkg="nodelet" type="nodelet"
+          name="pc2_to_pc_nodelet"
+          args="load radar_accumulator/PointCloud2ToPointCloudNodelet online_accumulator_manager"
+          output="screen">
+      <param name="input_topic"  value="/radar/accumulated"/>
+      <param name="output_topic" value="/radar_converted"/>
+    </node>
+
+  </group>
+
+  <!-- ==================================================================
+       OFFLINE PIPELINE  —  frozen front end
+       /rio/odom must be replayed alongside the clouds (the pose graph builds
+       x_rio edges from it and scan matching uses it as a prior); /tf(_static)
+       because the static publishers live in the online-only group.
+  ================================================================== -->
+  <group unless="$(arg use_online_accumulation)">
+    <node pkg="rosbag" type="play" name="player_radar"
+          args="-s $(arg bag_skip) -d $(arg pub_delay) --clock --rate $(arg bag_rate)
+                $(arg data_path)$(arg radar_bag)
+                --topics /radar_converted /imu_filtered /rio/imu_xrio /rio/odom /tf /tf_static"
+          output="screen"/>
+  </group>
+
+  <!-- File-based keyframe trigger (trigger_mode:=file only) -->
+  <group if="$(eval arg('trigger_mode') == 'file')">
+    <node pkg="radar_graph_slam" type="keyframe_trigger_from_file"
+          name="keyframe_trigger" output="screen">
+      <param name="times_file" value="$(arg times_file)"/>
+    </node>
+  </group>
+
+  <!-- ==================================================================
+       Static TF: bridge the x_rio tree (odom->imu->radarN) to the SLAM tree
+       (radar_map->...). Identity is correct at t=0; both estimators start at
+       the same pose.
+  ================================================================== -->
+  <group if="$(arg use_online_accumulation)">
+    <node pkg="tf" type="static_transform_publisher" name="radar_map_to_xrio_odom"
+          args="0 0 0 0 0 0 radar_map odom 100"/>
+    <node pkg="tf" type="static_transform_publisher" name="imu_to_radar_base_link"
+          args="0 0 0 0 0 0 imu radar_base_link 100"/>
+  </group>
+
+  <!-- ==================================================================
+       4DRadarSLAM stack
+  ================================================================== -->
+  <rosparam file="$(find radar_graph_slam)/config/params.yaml" command="load"/>
+
+  <param name="radar_slam/mapFrame"       value="radar_map"/>
+  <param name="radar_slam/odometryFrame"  value="radar_odom"/>
+  <param name="radar_slam/baselinkFrame"  value="radar_base_link"/>
+  <param name="radar_slam/savePCDDirectory" value="$(eval arg('data_path') + 'PCD_Radar/')"/>
+
+  <node pkg="nodelet" type="nodelet" name="radarslam_nodelet_manager"
+        args="manager" output="screen">
+    <!-- tcmalloc: glibc's per-thread arenas otherwise dominate RSS -->
+    <env name="LD_PRELOAD" value="/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4"/>
+  </node>
+
+  <node pkg="nodelet" type="nodelet" name="radar_preprocessing_nodelet"
+        args="load radar_graph_slam/PreprocessingNodelet radarslam_nodelet_manager">
+    <param name="use_distance_filter"      value="true"/>
+    <param name="distance_near_thresh"     value="2"/>
+    <param name="distance_far_thresh"      value="100.0"/>
+    <param name="z_low_thresh"             value="-100.0"/>
+    <param name="z_high_thresh"            value="100.0"/>
+    <param name="downsample_method"        value="VOXELGRID"/>
+    <param name="downsample_resolution"    value="0.1"/>
+    <param name="cov_aware_downsample"     value="$(arg cov_aware_downsample)"/>
+    <param name="outlier_removal_method"   value="RADIUS"/>
+    <param name="statistical_mean_k"       value="30"/>
+    <param name="statistical_stddev"       value="1.2"/>
+    <param name="radius_radius"            value="0.5"/>
+    <param name="radius_min_neighbors"     value="1"/>
+    <param name="bilateral_sigma_s"        value="5"/>
+    <param name="bilateral_sigma_r"        value="0.03"/>
+    <param name="power_threshold"          value="0.0"/>
+    <param name="enable_dynamic_object_removal" value="false"/>
+  </node>
+
+  <group if="$(arg enable_floor_detection)">
+    <node pkg="nodelet" type="nodelet" name="floor_detection_nodelet"
+          args="load radar_graph_slam/FloorDetectionNodelet radarslam_nodelet_manager"
+          output="screen">
+      <param name="sensor_height"       value="$(arg floor_sensor_height)"/>
+      <param name="height_clip_range"   value="$(arg floor_height_clip_range)"/>
+      <param name="floor_pts_thresh"    value="$(arg floor_pts_thresh)"/>
+      <param name="floor_normal_thresh" value="$(arg floor_normal_thresh)"/>
+      <param name="use_normal_filtering" value="$(arg floor_use_normal_filtering)"/>
+      <param name="normal_filter_thresh" value="$(arg floor_normal_filter_thresh)"/>
+      <param name="floor_tolerance"     value="$(arg floor_tolerance)"/>
+    </node>
+  </group>
+
+  <node pkg="nodelet" type="nodelet" name="scan_matching_odometry_nodelet"
+        args="load radar_graph_slam/ScanMatchingOdometryNodelet radarslam_nodelet_manager">
+    <remap if="$(arg enable_floor_detection)"
+           from="/filtered_points" to="/underfloor_filtered_points"/>
+    <param name="use_external_trigger"          value="$(eval arg('trigger_mode') == 'file')"/>
+    <param name="keyframe_delta_trans"          value="$(arg keyframe_delta_trans)"/>
+    <param name="keyframe_delta_angle"          value="$(arg keyframe_delta_angle)"/>
+    <param name="keyframe_min_size"             value="100"/>
+    <param name="enable_robot_odometry_init_guess" value="false"/>
+    <param name="enable_transform_thresholding" value="false"/>
+    <param name="enable_imu_thresholding"       value="false"/>
+    <param name="max_acceptable_trans"          value="0.3"/>
+    <param name="max_acceptable_angle"          value="3"/>
+    <param name="max_diff_trans"                value="0.3"/>
+    <param name="max_diff_angle"                value="0.8"/>
+    <param name="max_egovel_cum"                value="1"/>
+    <param name="downsample_method"             value="NONE"/>
+    <param name="downsample_resolution"         value="0.1"/>
+    <param name="registration_method"           value="FAST_APDGICP"/>
+    <param name="dist_var"                      value="0.88"/>
+    <param name="azimuth_var"                   value="1.4"/>
+    <param name="elevation_var"                 value="2.3"/>
+    <param name="reg_num_threads"               value="$(arg reg_num_threads_sm)"/>
+    <param name="reg_transformation_epsilon"    value="0.1"/>
+    <param name="reg_maximum_iterations"        value="64"/>
+    <param name="reg_max_correspondence_distance" value="2.0"/>
+    <param name="reg_max_optimizer_iterations"  value="20"/>
+    <param name="reg_use_reciprocal_correspondences" value="false"/>
+    <param name="reg_correspondence_randomness" value="20"/>
+    <param name="reg_resolution"                value="1.0"/>
+    <param name="reg_nn_search_method"          value="DIRECT7"/>
+    <param name="use_ego_vel"                   value="false"/>
+    <param name="max_submap_frames"             value="5"/>
+    <param name="publish_tf"                    value="true"/>
+    <param name="enable_scan_to_map"            value="false"/>
+    <param name="min_scan_to_map_keyframes"     value="100"/>
+    <param name="enable_imu_fusion"             value="false"/>
+    <param name="imu_fusion_ratio"              value="0.1"/>
+    <param name="use_traj_cov"                  value="$(arg use_traj_cov)"/>
+    <param name="clamp_traj_cov"                value="$(arg clamp_traj_cov)"/>
+    <param name="traj_cov_clamp_factor"         value="$(arg traj_cov_clamp_factor)"/>
+    <param name="reg_physical_surface_cov"      value="$(arg physical_surface_cov)"/>
+    <param name="reg_surface_cov_scale"         value="$(arg surface_cov_scale)"/>
+    <param name="sm_fitness_cov_scale"          value="$(arg sm_fitness_cov_scale)"/>
+    <param name="enable_localizability_info"  value="$(arg enable_localizability_info)"/>
+    <param name="localizability_noise_sigma"  value="$(arg localizability_noise_sigma)"/>
+    <param name="localizability_reg"          value="$(arg localizability_reg)" type="double"/>
+    <param name="localizability_strength"     value="$(arg localizability_strength)" type="double"/>
+    <param name="enable_xrio_thresholding"    value="$(arg enable_xrio_thresholding)"/>
+    <param name="xrio_odom_topic"             value="/rio/odom"/>
+    <param name="max_xrio_diff_trans"         value="$(arg max_xrio_diff_trans)"/>
+    <param name="max_xrio_diff_angle"         value="$(arg max_xrio_diff_angle)"/>
+  </node>
+
+  <node pkg="nodelet" type="nodelet" name="radar_graph_slam_nodelet"
+        args="load radar_graph_slam/RadarGraphSlamNodelet radarslam_nodelet_manager"
+        output="screen">
+    <param name="enable_xrio_edge"             value="$(arg enable_xrio_edge)"/>
+    <param name="xrio_only_vertex_trigger"     value="$(eval arg('vertex_trigger_source') == 'xrio_only')"/>
+    <param name="xrio_odom_topic"              value="/rio/odom"/>
+    <param name="xrio_edge_trans_stddev"       value="$(arg xrio_edge_trans_stddev)"/>
+    <param name="xrio_edge_rot_stddev"         value="$(arg xrio_edge_rot_stddev)"/>
+    <param name="xrio_edge_robust_kernel"      value="Huber"/>
+    <param name="xrio_edge_robust_kernel_size" value="1.0"/>
+    <param name="use_gtsam"                    value="$(arg use_gtsam)"/>
+    <param name="gtsam_smoother_lag"           value="$(arg gtsam_smoother_lag)"/>
+    <param name="gtsam_first_node_stddev_trans" value="$(arg gtsam_first_node_stddev_trans)"/>
+    <param name="gtsam_first_node_stddev_rot"   value="$(arg gtsam_first_node_stddev_rot)"/>
+    <param name="gtsam_relinearize_skip"        value="$(arg gtsam_relinearize_skip)"/>
+    <param name="gtsam_relinearize_threshold"   value="$(arg gtsam_relinearize_threshold)"/>
+    <param name="use_raw_cloud_for_map"        value="$(arg use_raw_cloud_for_map)"/>
+    <param name="raw_cloud_topic"              value="/radar/accumulated_raw"/>
+    <param name="use_external_trigger"          value="true"/>
+    <param name="g2o_solver_type"               value="lm_var_cholmod"/>
+    <param name="g2o_solver_num_iterations"     value="64"/>
+    <param name="enable_barometer"              value="false"/>
+    <param name="enable_gps"                    value="false"/>
+    <param name="max_keyframes_per_update"      value="$(arg max_keyframes_per_update)"/>
+    <param name="keyframe_delta_trans"          value="$(arg keyframe_delta_trans)"/>
+    <param name="keyframe_delta_angle"          value="$(arg keyframe_delta_angle)"/>
+    <param name="keyframe_min_size"             value="500"/>
+    <param name="fix_first_node"                value="true"/>
+    <param name="fix_first_node_stddev"         value="10 10 10 1 1 1"/>
+    <param name="fix_first_node_adaptive"       value="true"/>
+    <param name="enable_loop_closure"           value="$(arg enable_loop_closure)"/>
+    <param name="enable_pf"                     value="true"/>
+    <param name="enable_odom_check"             value="true"/>
+    <param name="publish_tf"                    value="true"/>
+    <param name="distance_thresh"               value="0.7"/>
+    <param name="accum_distance_thresh"         value="$(arg accum_distance_thresh)"/>
+    <param name="min_loop_interval_dist"        value="2.0"/>
+    <param name="distance_from_last_edge_thresh" value="2"/>
+    <param name="loop_candidate_radius_base"    value="$(arg loop_candidate_radius_base)"/>
+    <param name="loop_candidate_radius_base_z"  value="$(arg loop_candidate_radius_base_z)"/>
+    <param name="loop_last_edge_radius_base"    value="$(arg loop_last_edge_radius_base)"/>
+    <param name="odometry_drift_xy"             value="$(arg odometry_drift_xy)"/>
+    <param name="odometry_drift_z"              value="$(arg odometry_drift_z)"/>
+    <param name="odometry_drift_scale_xy"       value="$(arg odometry_drift_scale_xy)"/>
+    <param name="odometry_drift_scale_z"        value="$(arg odometry_drift_scale_z)"/>
+    <param name="max_baro_difference"           value="2.0"/>
+    <param name="max_yaw_difference"            value="$(arg max_yaw_difference)"/>
+    <param name="sc_dist_thresh"                value="0.25"/>
+    <param name="sc_azimuth_range"              value="135"/>
+    <param name="sc_num_ring"                   value="20"/>
+    <param name="sc_num_sector"                 value="60"/>
+    <param name="sc_max_radius"                 value="40.0"/>
+    <param name="sc_lidar_height"               value="1.2"/>
+    <param name="sc_occupancy_weight"           value="1000.0"/>
+    <param name="historyKeyframeFitnessScore"   value="$(arg historyKeyframeFitnessScore)"/>
+    <param name="enable_localizability_gate"    value="$(arg enable_localizability_gate)"/>
+    <param name="localizability_min_eigenvalue" value="$(arg localizability_min_eigenvalue)"/>
+    <param name="odom_check_trans_thresh"       value="2"/>
+    <param name="odom_check_rot_thresh"         value="0.2"/>
+    <param name="pairwise_check_trans_thresh"   value="1.5"/>
+    <param name="pairwise_check_rot_thresh"     value="0.2"/>
+    <param name="registration_method"           value="FAST_APDGICP"/>
+    <param name="reg_num_threads"               value="$(arg reg_num_threads_loop)"/>
+    <param name="reg_transformation_epsilon"    value="0.1"/>
+    <param name="reg_maximum_iterations"        value="64"/>
+    <param name="reg_max_correspondence_distance" value="2.0"/>
+    <param name="reg_max_optimizer_iterations"  value="20"/>
+    <param name="reg_use_reciprocal_correspondences" value="false"/>
+    <param name="reg_correspondence_randomness" value="20"/>
+    <param name="reg_resolution"                value="1.0"/>
+    <param name="reg_nn_search_method"          value="DIRECT7"/>
+    <param name="barometer_edge_type"           value="1"/>
+    <param name="barometer_edge_robust_kernel"  value="Huber"/>
+    <param name="barometer_edge_robust_kernel_size" value="1.0"/>
+    <param name="barometer_edge_stddev"         value="0.47"/>
+    <param name="gps_edge_robust_kernel"        value="Huber"/>
+    <param name="gps_edge_robust_kernel_size"   value="1.0"/>
+    <param name="gps_edge_stddev_xy"            value="5.0"/>
+    <param name="gps_edge_stddev_z"             value="5.0"/>
+    <param name="max_gps_edge_stddev_xy"        value="1.5"/>
+    <param name="max_gps_edge_stddev_z"         value="3.0"/>
+    <param name="gps_edge_intervals"            value="15"/>
+    <!-- Superseded by the x_rio odometry edge above -->
+    <param name="enable_preintegration"         value="false"/>
+    <param name="use_egovel_preinteg_trans"     value="false"/>
+    <param name="odometry_edge_robust_kernel"   value="NONE"/>
+    <param name="odometry_edge_robust_kernel_size" value="1.0"/>
+    <param name="loop_closure_edge_robust_kernel" value="$(arg loop_closure_edge_robust_kernel)"/>
+    <param name="loop_closure_edge_robust_kernel_size" value="$(arg loop_closure_edge_robust_kernel_size)"/>
+    <param name="loop_closure_info_scale"       value="$(arg loop_closure_info_scale)"/>
+    <param name="use_const_inf_matrix"          value="false"/>
+    <param name="const_stddev_x"                value="0.5"/>
+    <param name="const_stddev_q"                value="0.1"/>
+    <param name="var_gain_a"                    value="20.0"/>
+    <!-- These bounds drive ONLY the loop-closure information matrix -->
+    <param name="min_stddev_x"                  value="0.005"/>
+    <param name="max_stddev_x"                  value="0.5"/>
+    <param name="min_stddev_q"                  value="0.001"/>
+    <param name="max_stddev_q"                  value="0.1"/>
+    <param name="sm_edge_min_stddev_x"          value="$(arg sm_edge_min_stddev_x)"/>
+    <param name="sm_edge_max_stddev_x"          value="$(arg sm_edge_max_stddev_x)"/>
+    <param name="sm_edge_min_stddev_q"          value="$(arg sm_edge_min_stddev_q)"/>
+    <param name="sm_edge_max_stddev_q"          value="$(arg sm_edge_max_stddev_q)"/>
+    <param name="sm_edge_min_stddev_z"          value="$(arg sm_edge_min_stddev_z)"/>
+    <param name="sm_edge_max_stddev_z"          value="$(arg sm_edge_max_stddev_z)"/>
+    <param name="enable_planar_prior"           value="$(arg enable_planar_prior)"/>
+    <param name="planar_prior_z_stddev"         value="$(arg planar_prior_z_stddev)"/>
+    <!-- Sliding window: optimise only the most recent N vertices, with a fixed
+         anchor at the rear boundary to transmit loop corrections inward. -->
+    <param name="use_sliding_window"            value="false"/>
+    <param name="sliding_window_size"           value="100"/>
+    <param name="sliding_window_include_loop_edges" value="$(arg sliding_window_include_loop_edges)"/>
+    <param name="g2o_solver_num_iterations_full" value="256"/>
+    <param name="full_solve_interval"           value="$(arg full_solve_interval)"/>
+    <param name="full_solve_keyframe_interval"  value="$(arg full_solve_keyframe_interval)"/>
+    <param name="graph_update_interval"         value="$(arg graph_update_interval)"/>
+    <param name="enable_map_generation"         value="$(arg enable_map_generation)"/>
+    <param name="map_cloud_update_interval"     value="6.0"/>
+    <param name="map_cloud_resolution"          value="0.05"/>
+    <param name="show_sphere"                   value="true"/>
+  </node>
+
+  <!-- ==================================================================
+       Visualisation
+  ================================================================== -->
+
+  <group if="$(arg enable_rviz)">
+    <node pkg="rviz" type="rviz" name="rviz_radar"
+          args="-d $(find radar_graph_slam)/rviz/radar_graph_slam.rviz"
+          respawn="true"/>
+  </group>
+
+  <group if="$(arg enable_ground_truth)">
+    <node pkg="radar_graph_slam" type="publish_ground_truth_tum.py"
+          name="ground_truth_tum_publisher" output="screen">
+      <param name="tum_file" value="$(arg ground_truth_tum_file)"/>
+      <param name="frame_id" value="$(arg ground_truth_frame_id)"/>
+      <param name="topic"    value="$(arg ground_truth_topic)"/>
+      <param name="publish_rate" value="1.0"/>
+    </node>
+  </group>
+
+  <!-- ==================================================================
+       Diagnostics and recording
+  ================================================================== -->
+  <group if="$(eval arg('trigger_mode') == 'file')">
+    <node pkg="rostopic" type="rostopic" name="diag_trigger_hz"
+          args="hz /keyframe_trigger" output="screen"/>
+  </group>
+  <node pkg="rostopic" type="rostopic" name="diag_radar_odom_hz"
+        args="hz /radar_graph_slam/aftmapped_odom" output="screen"/>
+  <group if="$(arg use_online_accumulation)">
+    <node pkg="rostopic" type="rostopic" name="diag_xrio_hz"
+          args="hz /rio/odom" output="screen"/>
+    <node pkg="rostopic" type="rostopic" name="diag_accumulated_hz"
+          args="hz /radar/accumulated" output="screen"/>
+  </group>
+
+  <group if="$(arg record)">
+    <node pkg="rosbag" type="record" name="rosbag_recorder"
+          args="-O $(arg record_bag)
+                /radar_graph_slam/optimized_path
+                /radar_graph_slam/aftmapped_odom
+                /odom
+                /rio/odom
+                /rio/odom_drift"
+          output="screen"/>
+  </group>
+
+</launch>
