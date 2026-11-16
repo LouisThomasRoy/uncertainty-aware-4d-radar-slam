@@ -3,11 +3,9 @@
   <name>radar_accumulator</name>
   <version>1.0.0</version>
   <description>
-    Fast C++ port of accumulate_radar_xrio.py.
-    Reads radar + IMU bags, applies SE(3) motion compensation and per-point
-    trajectory/sensor covariance propagation, and writes accumulated
-    PointCloud2 bags.  Uses OpenMP to parallelise the sliding-window buffer
-    loop – typically 100-500x faster than the Python original.
+    Online sliding-window radar accumulation as ROS nodelets: SE(3) motion
+    compensation with x_rio odometry and per-point trajectory/sensor
+    covariance propagation, plus radar format conversion helpers.
   </description>
 
   <maintainer email="todo@todo.com">User</maintainer>
@@ -15,7 +13,6 @@
 
   <buildtool_depend>catkin</buildtool_depend>
 
-  <depend>rosbag</depend>
   <depend>sensor_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>std_msgs</depend>

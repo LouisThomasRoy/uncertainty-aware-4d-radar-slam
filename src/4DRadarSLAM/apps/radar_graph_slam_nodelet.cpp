@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <malloc.h>   // mallopt / malloc_trim
 
@@ -59,6 +60,8 @@ extern "C" void MallocExtension_ReleaseFreeMemory(void) __attribute__((weak));
 #include <radar_graph_slam/ros_time_hash.hpp>
 #include <radar_graph_slam/FloorCoeffs.h>
 #include <radar_graph_slam/graph_slam.hpp>
+#include <radar_graph_slam/edge_covariance.hpp>
+#include <radar_graph_slam/sync_drop_counter.hpp>
 #include <radar_graph_slam/gtsam_graph_slam.hpp>
 #include <radar_graph_slam/keyframe.hpp>
 #include <radar_graph_slam/keyframe_updater.hpp>
@@ -83,6 +86,7 @@ extern "C" void MallocExtension_ReleaseFreeMemory(void) __attribute__((weak));
 #include <barometer_bmp388/Barometer.h>
 
 #include "utility_radar.h"
+#include "rio_utils/timing_log.h"
 
 using namespace std;
 
@@ -102,39 +106,6 @@ static std::string padZeros(int val, int num_digits = 6) {
     std::ostringstream out;
     out << std::internal << std::setfill('0') << std::setw(num_digits) << val;
     return out.str();
-}
-
-// ---------------------------------------------------------------------------
-// Helpers for xrio step-by-step covariance accumulation
-// Lie layout: [phi (rotation, 0:2), rho (translation, 3:5)]
-// ---------------------------------------------------------------------------
-static Eigen::Matrix<double,6,6> se3Adjoint_rgs(const Eigen::Isometry3d& T) {
-  const Eigen::Matrix3d C = T.linear();
-  const Eigen::Vector3d t = T.translation();
-  Eigen::Matrix3d t_cross;
-  t_cross <<    0, -t(2),  t(1),
-              t(2),     0, -t(0),
-             -t(1),  t(0),     0;
-  Eigen::Matrix<double,6,6> Ad = Eigen::Matrix<double,6,6>::Zero();
-  Ad.block<3,3>(0,0) = C;
-  Ad.block<3,3>(3,0) = t_cross * C;
-  Ad.block<3,3>(3,3) = C;
-  return Ad;
-}
-
-// Convert a ROS-layout [pos(0:2), att(3:5)] absolute covariance to a
-// right-perturbation Lie-layout [phi(0:2), rho(3:5)] covariance at pose T:
-//   P_lie  = block-permute(P_ros)   (swap pos↔att blocks)
-//   Sigma^r = Ad(T^{-1}) P_lie Ad(T^{-1})^T
-static Eigen::Matrix<double,6,6> rosToRightLieCov(
-    const Eigen::Matrix<double,6,6>& P_ros, const Eigen::Isometry3d& T) {
-  Eigen::Matrix<double,6,6> P_lie;
-  P_lie.block<3,3>(0,0) = P_ros.block<3,3>(3,3);  // att-att
-  P_lie.block<3,3>(0,3) = P_ros.block<3,3>(3,0);  // att-pos
-  P_lie.block<3,3>(3,0) = P_ros.block<3,3>(0,3);  // pos-att
-  P_lie.block<3,3>(3,3) = P_ros.block<3,3>(0,0);  // pos-pos
-  Eigen::Matrix<double,6,6> Ad_inv = se3Adjoint_rgs(T.inverse());
-  return Ad_inv * P_lie * Ad_inv.transpose();
 }
 
 namespace radar_graph_slam {
@@ -224,15 +195,17 @@ public:
                      full_solve_iterations_periodic_, full_solve_interval_);
       }
     }
-    // ---- Ensure vertex trigger source is compatible with available odometry ----
-    // Read these early so KeyframeUpdater sees the corrected value.
+    // ---- Odometry edges and the x_rio pose of the vertex trigger ----
+    // The x_rio pose is read whenever the x_rio edge or the vertex trigger uses
+    // it, so that switching either odometry edge off leaves the vertices as
+    // they are.
+    enable_sm_edge_   = private_nh.param<bool>("enable_sm_edge", true);
     enable_xrio_edge_ = private_nh.param<bool>("enable_xrio_edge", false);
-    if (private_nh.param<bool>("xrio_only_vertex_trigger", false) && !enable_xrio_edge_) {
-      NODELET_WARN("xrio_only_vertex_trigger=true but enable_xrio_edge=false — "
-                   "no x_rio pose will be available; no new vertices will ever be created! "
-                   "Auto-falling back to scan-matching vertex trigger.");
-      private_nh.setParam("xrio_only_vertex_trigger", false);
-    }
+    xrio_vertex_trigger_ = private_nh.param<bool>("xrio_vertex_trigger", true) ||
+                           private_nh.param<bool>("xrio_only_vertex_trigger", false);
+    use_xrio_pose_ = enable_xrio_edge_ || xrio_vertex_trigger_;
+    if (!enable_sm_edge_ && !enable_xrio_edge_)
+      NODELET_WARN("enable_sm_edge and enable_xrio_edge are both false: no odometry edge between keyframes");
 
     keyframe_updater.reset(new KeyframeUpdater(private_nh));
     loop_detector.reset(new LoopDetector(private_nh));
@@ -271,9 +244,16 @@ public:
     registration = select_registration_method(private_nh);
 
     // subscribers
-    odom_sub.reset(new message_filters::Subscriber<nav_msgs::Odometry>(mt_nh, odomTopic, 256));
-    cloud_sub.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(mt_nh, "/filtered_points", 32));
-    sync.reset(new message_filters::Synchronizer<ApproxSyncPolicy>(ApproxSyncPolicy(32), *odom_sub, *cloud_sub));
+    // The clouds wait here for their scan-matching odometry, which runs behind
+    // them when registration is slow: no input is dropped (unbounded
+    // subscriber queues, kInputSyncQueue in the synchronizer), and any message
+    // dropped anyway is reported as an error (SyncDropCounter; registered
+    // before the synchronizer so that it sees each message first).
+    odom_sub.reset(new message_filters::Subscriber<nav_msgs::Odometry>(mt_nh, odomTopic, 0));
+    cloud_sub.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(mt_nh, "/filtered_points", 0));
+    odom_sub->registerCallback(boost::bind(&RadarGraphSlamNodelet::odom_arrived, this, _1));
+    cloud_sub->registerCallback(boost::bind(&RadarGraphSlamNodelet::cloud_arrived, this, _1));
+    sync.reset(new message_filters::Synchronizer<ApproxSyncPolicy>(ApproxSyncPolicy(kInputSyncQueue), *odom_sub, *cloud_sub));
     sync->registerCallback(boost::bind(&RadarGraphSlamNodelet::cloud_callback, this, _1, _2));
     
     if(private_nh.param<bool>("enable_gps", true)) {
@@ -294,30 +274,48 @@ public:
     // the odometry topic fires at ~10-20 Hz instead of 200 Hz, and the queue
     // is bounded.  The relative transform captures both translation and
     // rotation (Doppler-corrected velocity + IMU-integrated orientation).
-    // (enable_xrio_edge_ was already read above, before KeyframeUpdater construction.)
+    // (enable_xrio_edge_ and use_xrio_pose_ were read above.)
     xrio_edge_trans_stddev_ = private_nh.param<double>("xrio_edge_trans_stddev", 0.5);
     xrio_edge_rot_stddev_   = private_nh.param<double>("xrio_edge_rot_stddev",   0.1);
+    // Translational random walk of the x_rio edge covariance [m/sqrt(s)],
+    // horizontal and vertical in the navigation frame, calibrated per platform
+    // against ground truth (0 = off, see edge_cov::accumulate_xrio_drift_cov).
+    xrio_edge_horizontal_density_ = private_nh.param<double>("xrio_edge_horizontal_density", 0.0);
+    xrio_edge_vertical_density_   = private_nh.param<double>("xrio_edge_vertical_density",   0.0);
 
-    // Clamp scan-matching edge covariance to avoid very weak/very strong
-    // edges when the accumulated fitness-score covariance drifts out of range.
-    // Reuses the legacy InformationMatrixCalculator stddev bounds.
+    // Upper bounds on the scan-matching edge standard deviations, so that a
+    // failed registration (fitness score at its maximum) does not leave a free
+    // edge.  No lower bounds: the edge keeps the covariance the front end sends.
+    // Odometry-edge bounds are DECOUPLED from the loop-closure
+    // InformationMatrixCalculator bounds (max_stddev_x/q), whose values they
+    // take by default.
     sm_edge_cov_clamp_     = private_nh.param<bool>("sm_edge_cov_clamp", true);
-    sm_edge_diagonal_only_ = private_nh.param<bool>("sm_edge_diagonal_only", true);
-    // Odometry-edge stddev clamps are now DECOUPLED from the loop-closure
-    // InformationMatrixCalculator bounds (min_stddev_x/q).  Previously they
-    // reused those names, so loosening odometry also weakened loop closures.
-    // The dedicated sm_edge_* params default to the legacy min/max_stddev_*
-    // values for backward compatibility.
-    sm_edge_min_stddev_x_  = private_nh.param<double>("sm_edge_min_stddev_x", private_nh.param<double>("min_stddev_x", 0.1));
     sm_edge_max_stddev_x_  = private_nh.param<double>("sm_edge_max_stddev_x", private_nh.param<double>("max_stddev_x", 5.0));
-    sm_edge_min_stddev_q_  = private_nh.param<double>("sm_edge_min_stddev_q", private_nh.param<double>("min_stddev_q", 0.05));
     sm_edge_max_stddev_q_  = private_nh.param<double>("sm_edge_max_stddev_q", private_nh.param<double>("max_stddev_q", 0.2));
-    // Vertical (Z) translation is clamped separately: 4D radar has poor
-    // elevation observability, so its odometry Z should be far weaker than
-    // X/Y, letting the planar prior and loop closures own the Z profile.
-    // Defaults to the X/Y bounds when not set.
-    sm_edge_min_stddev_z_  = private_nh.param<double>("sm_edge_min_stddev_z", sm_edge_min_stddev_x_);
+    // Vertical (Z) translation has its own bound (poor radar elevation);
+    // defaults to the X/Y bound when not set.
     sm_edge_max_stddev_z_  = private_nh.param<double>("sm_edge_max_stddev_z", sm_edge_max_stddev_x_);
+    // The full localizability modes produce correlated covariances, so their
+    // edges keep the full 6x6 matrix; iso / diag keep the earlier diagonal edges.
+    {
+      edge_cov::LocalizabilityMode mode = edge_cov::LocalizabilityMode::Diag;
+      const std::string mode_name = private_nh.param<std::string>("localizability_mode", "diag");
+      if (!edge_cov::parse_localizability_mode(mode_name, &mode))
+        NODELET_ERROR_STREAM("unknown localizability_mode '" << mode_name << "'");
+      sm_edge_diagonal_only_ = private_nh.param<bool>("sm_edge_diagonal_only", !edge_cov::is_full_mode(mode));
+      std::cout << "localizability_mode = " << mode_name << ", sm_edge_diagonal_only = "
+                << (sm_edge_diagonal_only_ ? "true" : "false") << std::endl;
+    }
+
+    // Fusion of the SM and x_rio edges of one keyframe interval, whose errors
+    // are correlated: independent (default) | ci | ci_half, see
+    // edge_cov::OdomEdgeFusion.
+    {
+      const std::string fusion = private_nh.param<std::string>("odometry_edge_fusion", "independent");
+      if (!edge_cov::parse_odom_edge_fusion(fusion, &odom_edge_fusion_))
+        NODELET_ERROR_STREAM("unknown odometry_edge_fusion '" << fusion << "'");
+      std::cout << "odometry_edge_fusion = " << fusion << std::endl;
+    }
 
     // Additional loop-only scaling to keep loop closure constraints softer
     // than odometry constraints when needed.
@@ -327,16 +325,26 @@ public:
       loop_closure_info_scale_ = 0.0;
     }
 
-    if (sm_edge_min_stddev_x_ > sm_edge_max_stddev_x_) std::swap(sm_edge_min_stddev_x_, sm_edge_max_stddev_x_);
-    if (sm_edge_min_stddev_q_ > sm_edge_max_stddev_q_) std::swap(sm_edge_min_stddev_q_, sm_edge_max_stddev_q_);
-
-    if (enable_xrio_edge_) {
+    if (use_xrio_pose_) {
       const std::string xrio_topic =
           private_nh.param<std::string>("xrio_odom_topic", "/rio/odom");
       xrio_odom_sub_ = mt_nh.subscribe(
           xrio_topic, 500, &RadarGraphSlamNodelet::xrio_odom_callback, this);
+    }
+    if (enable_xrio_edge_) {
+      const std::string xrio_topic =
+          private_nh.param<std::string>("xrio_odom_topic", "/rio/odom");
+      // The x_rio edge covariance is compounded from the process-noise
+      // increments x_rio publishes next to its odometry (<topic>_drift), see
+      // edge_cov::accumulate_xrio_drift_cov.
+      const std::string drift_topic = xrio_topic + "_drift";
+      xrio_drift_sub_ = mt_nh.subscribe(
+          drift_topic, 500, &RadarGraphSlamNodelet::xrio_drift_callback, this);
+      NODELET_INFO("x_rio edge covariance from %s", drift_topic.c_str());
       NODELET_INFO("x_rio odometry edges ENABLED  topic=%s  trans_σ=%.3f  rot_σ=%.3f",
                    xrio_topic.c_str(), xrio_edge_trans_stddev_, xrio_edge_rot_stddev_);
+      NODELET_INFO("x_rio edge translational random walk: horizontal %.4f, vertical %.4f m/sqrt(s)",
+                   xrio_edge_horizontal_density_, xrio_edge_vertical_density_);
     }
 
     // Raw cloud for map: subscribe to single-frame clouds from the accumulator
@@ -353,6 +361,34 @@ public:
     }
 
     command_sub = nh.subscribe("/command", 10, &RadarGraphSlamNodelet::command_callback, this);
+
+    // Optional per-edge log (CSV, one row per edge added to the graph; empty path
+    // = off).  Columns: type (sm, sm_fallback, xrio, xrio_fixed, loop, anchor,
+    // planar_z), vertex indices v0/v1 and their stamps as passed to the graph
+    // (anchor: v0 = -1; planar_z: v0 = v1), added (0 when the edge is exported
+    // but not added), measurement T_{v0 v1} (t, q xyzw), the covariance as built
+    // C (6x6 row-major, Lie layout [phi; rho], in the edge's error frame; sm:
+    // before the upper bounds, xrio: after the PSD clamp, others: inverse of the
+    // information; planar_z: only the z entry), the information I passed to
+    // the graph (6x6 row-major, ROS layout [t; r], before the g2o rotational
+    // rescale), the six upper-bound flags of the sm edge, the odometry-edge
+    // fusion weight, the scan-matching messages received in the interval, the
+    // /rio/odom_drift samples in the interval, robust kernel and size.
+    const std::string edge_log_path = private_nh.param<std::string>("graph_edge_log", "");
+    if (!edge_log_path.empty()) {
+      edge_log_.open(edge_log_path, std::ios::out | std::ios::trunc);
+      if (!edge_log_) {
+        NODELET_ERROR_STREAM("cannot open graph_edge_log " << edge_log_path);
+      } else {
+        edge_log_ << "type,v0,v1,stamp0,stamp1,added,tx,ty,tz,qx,qy,qz,qw";
+        for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) edge_log_ << ",C" << r << c;
+        for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) edge_log_ << ",I" << r << c;
+        for (int k = 0; k < 6; ++k) edge_log_ << ",bound" << k;
+        edge_log_ << ",weight,n_odom_msgs,n_drift,kernel,kernel_size\n"
+                  << std::setprecision(std::numeric_limits<double>::max_digits10);
+        NODELET_INFO_STREAM("graph_edge_log = " << edge_log_path);
+      }
+    }
 
     //***** publishers ******
     markers_pub = mt_nh.advertise<visualization_msgs::MarkerArray>("/radar_graph_slam/markers", 16);
@@ -451,6 +487,7 @@ public:
     } else {
       NODELET_INFO("Opened g2o file for writing: %s", g2o_path.c_str());
     }
+    pgSaveStream.precision(std::numeric_limits<double>::max_digits10);
 
     pgTimeSaveStream.open(times_path, std::fstream::out);
     if (!pgTimeSaveStream.is_open()) {
@@ -468,8 +505,19 @@ private:
    * @param odom_msg
    * @param cloud_msg
    */
+  void odom_arrived(const nav_msgs::OdometryConstPtr& msg) { odom_drops_.arrived(msg->header.stamp); }
+  void cloud_arrived(const sensor_msgs::PointCloud2::ConstPtr& msg) { cloud_drops_.arrived(msg->header.stamp); }
+
   void cloud_callback(const nav_msgs::OdometryConstPtr& odom_msg, const sensor_msgs::PointCloud2::ConstPtr& cloud_msg) {
     const ros::Time& stamp = cloud_msg->header.stamp;
+    {
+      const size_t n_odom = odom_drops_.used(odom_msg->header.stamp);
+      const size_t n_cloud = cloud_drops_.used(stamp);
+      if (n_odom || n_cloud)
+        NODELET_ERROR("inputs dropped before the cloud at %.6f: %zu clouds, %zu odometry messages "
+                      "(%zu / %zu in total)", stamp.toSec(), n_cloud, n_odom, cloud_drops_.total(),
+                      odom_drops_.total());
+    }
     Eigen::Isometry3d odom_now = odom2isometry(odom_msg);
     Eigen::Matrix4d matrix_map2base = Eigen::Matrix4d::Identity();
     // Read the latest keyframe snapshot (updated by optimization_timer_callback).
@@ -594,17 +642,19 @@ private:
     }
 
     //********** Decided whether to accept the frame as a key frame or not **********
-    // When x_rio edges are enabled, pre-fetch the interpolated x_rio pose so it
-    // can be passed to decide() as a secondary trigger.  The result is cached to
-    // avoid a second interpolation when building the keyframe below.
+    // Pre-fetch the interpolated x_rio pose so it can be passed to decide() as a
+    // secondary trigger.  The result is cached to avoid a second interpolation
+    // when building the keyframe below.
     boost::optional<Eigen::Isometry3d> xrio_pose_for_trigger;
     std::pair<boost::optional<Eigen::Isometry3d>,
               boost::optional<Eigen::Matrix<double,6,6>>> cached_xrio_result;
-    if (enable_xrio_edge_) {
+    if (use_xrio_pose_) {
       cached_xrio_result = interpolate_xrio_pose_and_cov(stamp.toSec());
-      xrio_pose_for_trigger = cached_xrio_result.first;
+      if (xrio_vertex_trigger_)
+        xrio_pose_for_trigger = cached_xrio_result.first;
     }
 
+    ++n_odom_msgs_since_keyframe_;
     if(!keyframe_updater->decide(odom_now, stamp, xrio_pose_for_trigger)) {
       std::lock_guard<std::mutex> lock(keyframe_queue_mutex);
       if(keyframe_queue.empty()) {
@@ -624,6 +674,8 @@ private:
     // Construct keyframe
     KeyFrame::Ptr keyframe(new KeyFrame(keyframe_index, stamp, odom_now, accum_d, cloud));
     keyframe->traj_covariances = traj_covs;  // per-point accumulation cov
+    keyframe->n_odom_msgs = n_odom_msgs_since_keyframe_;
+    n_odom_msgs_since_keyframe_ = 0;
     keyframe_index ++;
 
     // Store scan-matching covariance from the odometry message so that
@@ -645,11 +697,11 @@ private:
     // between consecutive keyframe nodes without ever buffering 200 Hz IMU.
     // Re-use the cached result fetched earlier (before decide()) to avoid
     // a duplicate interpolation.
-    if (enable_xrio_edge_) {
+    if (use_xrio_pose_) {
       keyframe->xrio_pose = cached_xrio_result.first;
       keyframe->xrio_cov  = cached_xrio_result.second;
       if (!keyframe->xrio_pose)
-        NODELET_WARN_THROTTLE(5.0, "x_rio odometry edge: no pose available at keyframe time %.3f", stamp.toSec());
+        NODELET_WARN_THROTTLE(5.0, "x_rio: no pose available at keyframe time %.3f", stamp.toSec());
     }
 
     if (enable_preintegration){
@@ -666,6 +718,13 @@ private:
       odom_frame2frame.header.seq = sequ; sequ ++;
       odom_frame2frame_pub.publish(odom_frame2frame);
       keyframe->trans_integrated = transf_integ;
+    }
+
+    // Until the graph has taken its first keyframe, the x_rio buffers keep
+    // everything from the first keyframe on (see flush_keyframe_queue()).
+    {
+      std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
+      if (std::isinf(xrio_keep_from_)) xrio_keep_from_ = stamp.toSec() - kXrioKeepMargin;
     }
 
     std::lock_guard<std::mutex> lock(keyframe_queue_mutex);
@@ -862,13 +921,49 @@ private:
   // x_rio odometry edge helpers
   // -----------------------------------------------------------------------
 
+  /** @brief Buffer x_rio drift increments (process noise per interval). */
+  void xrio_drift_callback(const nav_msgs::OdometryConstPtr& msg) {
+    edge_cov::XrioDriftSample s;
+    s.t = msg->header.stamp.toSec();
+    Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
+                         msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
+    s.T = Eigen::Matrix4d::Identity();
+    s.T.block<3,3>(0,0) = q.normalized().toRotationMatrix();
+    s.T.block<3,1>(0,3) << msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z;
+    for (int r = 0; r < 6; ++r)
+      for (int c = 0; c < 6; ++c) s.P_ros(r, c) = msg->pose.covariance[r * 6 + c];
+    std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
+    xrio_drift_queue_.push_back(s);
+    // At least 2000 samples, and every sample an x_rio edge not yet built
+    // still needs (edge_cov::evict_older_than).
+    edge_cov::evict_older_than(xrio_drift_queue_, 2000, xrio_keep_from_,
+                               [](const edge_cov::XrioDriftSample& d) { return d.t; });
+  }
+
+  /** @brief x_rio velocity covariance (nav frame) of the message nearest to @p t. */
+  Eigen::Matrix3d xrio_velocity_cov_at(double t) {
+    std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
+    Eigen::Matrix3d S = Eigen::Matrix3d::Zero();
+    double best = 1e9;
+    for (const auto& m : xrio_odom_queue_) {
+      const double d = std::abs(m->header.stamp.toSec() - t);
+      if (d < best) {
+        best = d;
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c) S(r, c) = m->twist.covariance[r * 6 + c];
+      }
+    }
+    return best < 0.5 ? S : Eigen::Matrix3d::Zero();
+  }
+
   /** @brief Buffer incoming x_rio odometry poses (bounded queue). */
   void xrio_odom_callback(const nav_msgs::OdometryConstPtr& msg) {
     std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
     xrio_odom_queue_.push_back(msg);
-    // Keep at most ~30 s of history at 20 Hz.
-    while (xrio_odom_queue_.size() > 600)
-      xrio_odom_queue_.pop_front();
+    // At least 600 messages (~30 s at 20 Hz), and every message the velocity
+    // covariance of an x_rio edge not yet built may still need.
+    edge_cov::evict_older_than(xrio_odom_queue_, 600, xrio_keep_from_,
+                               [](const nav_msgs::OdometryConstPtr& m) { return m->header.stamp.toSec(); });
   }
 
   /**
@@ -950,103 +1045,6 @@ private:
       cov_interp = cov1;
 
     return {T_interp, cov_interp};
-  }
-
-  /**
-   * @brief Accumulate x_rio covariance from t_start to t_end by walking the
-   *        buffered odometry queue step by step.
-   *
-   *  For each adjacent pair (k, k+1) in the queue that falls within [t_start, t_end]:
-   *    Sigma_incr = PSD_clamp( rightLieCov(T_{k+1}) - rightLieCov(T_k) )
-   *    T_step     = T_k^{-1} * T_{k+1}
-   *    Sigma_acc  = Sigma_incr + Ad(T_step) * Sigma_acc * Ad(T_step)^T
-   *
-   *  This mirrors OdomBuffer::accumulateCov in online_radar_accumulator_nodelet.cpp
-   *  and correctly handles Doppler measurement updates between keyframes (which
-   *  reduce the absolute covariance below what pure propagation would predict,
-   *  breaking the two-endpoint Adjoint-subtraction assumption).
-   *
-   *  Returns the accumulated covariance in Lie layout [phi(0:2), rho(3:5)].
-   *  Returns a zero matrix if not enough queue history is available.
-   */
-  Eigen::Matrix<double,6,6> accumulate_xrio_cov(double t_start, double t_end) {
-    std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
-    if (xrio_odom_queue_.empty()) return Eigen::Matrix<double,6,6>::Zero();
-
-    // Helper: nav_msgs/Odometry -> Isometry3d
-    auto msg_to_iso = [](const nav_msgs::OdometryConstPtr& m) {
-      Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
-      T.translation() << m->pose.pose.position.x,
-                         m->pose.pose.position.y,
-                         m->pose.pose.position.z;
-      Eigen::Quaterniond q(m->pose.pose.orientation.w,
-                           m->pose.pose.orientation.x,
-                           m->pose.pose.orientation.y,
-                           m->pose.pose.orientation.z);
-      q.normalize();
-      T.linear() = q.toRotationMatrix();
-      return T;
-    };
-
-    // Helper: nav_msgs/Odometry -> 6x6 ROS-layout covariance (or zero if unavailable)
-    auto msg_to_cov = [](const nav_msgs::OdometryConstPtr& m)
-        -> Eigen::Matrix<double,6,6> {
-      Eigen::Matrix<double,6,6> cov = Eigen::Matrix<double,6,6>::Zero();
-      const auto& c = m->pose.covariance;
-      for (int r = 0; r < 6; ++r)
-        for (int col = 0; col < 6; ++col)
-          cov(r, col) = c[r*6+col];
-      return cov;
-    };
-
-    Eigen::Matrix<double,6,6> Sigma_acc = Eigen::Matrix<double,6,6>::Zero();
-    bool started = false;
-    nav_msgs::OdometryConstPtr prev_msg = nullptr;
-
-    for (size_t i = 0; i + 1 < xrio_odom_queue_.size(); ++i) {
-      const auto& mk  = xrio_odom_queue_[i];
-      const auto& mk1 = xrio_odom_queue_[i + 1];
-      const double tk  = mk->header.stamp.toSec();
-      const double tk1 = mk1->header.stamp.toSec();
-
-      // Skip pairs entirely before the window
-      if (tk1 <= t_start) continue;
-      // Stop pairs entirely after the window
-      if (tk  >= t_end)   break;
-
-      const Eigen::Isometry3d T_k  = msg_to_iso(mk);
-      const Eigen::Isometry3d T_k1 = msg_to_iso(mk1);
-      const Eigen::Matrix<double,6,6> P_k  = msg_to_cov(mk);
-      const Eigen::Matrix<double,6,6> P_k1 = msg_to_cov(mk1);
-
-      // Incremental right-perturbation covariance for this step (Lie layout):
-      //   Sigma_incr = PSD_clamp( rightLieCov(T_{k+1}) - rightLieCov(T_k) )
-      Eigen::Matrix<double,6,6> Sigma_incr;
-      const bool has_cov = (P_k.diagonal().maxCoeff() > 0.0 &&
-                            P_k1.diagonal().maxCoeff() > 0.0);
-      if (has_cov) {
-        Sigma_incr = rosToRightLieCov(P_k1, T_k1) - rosToRightLieCov(P_k, T_k);
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eig(Sigma_incr);
-        Sigma_incr = eig.eigenvectors()
-                   * eig.eigenvalues().cwiseMax(0.0).asDiagonal()
-                   * eig.eigenvectors().transpose();
-      } else {
-        // No covariance available for this step: zero increment
-        Sigma_incr = Eigen::Matrix<double,6,6>::Zero();
-      }
-
-      // Adjoint of T_step = T_k^{-1} * T_{k+1}  (relative transform, Lie layout)
-      const Eigen::Isometry3d T_step = T_k.inverse() * T_k1;
-      const Eigen::Matrix<double,6,6> Ad_step = se3Adjoint_rgs(T_step);
-
-      // Recursive Adjoint formula:
-      //   Sigma_acc = Sigma_incr + Ad(T_step) * Sigma_acc * Ad(T_step)^T
-      Sigma_acc = Sigma_incr + Ad_step * Sigma_acc * Ad_step.transpose();
-      started = true;
-    }
-
-    if (!started) return Eigen::Matrix<double,6,6>::Zero();
-    return Sigma_acc;
   }
 
   // -----------------------------------------------------------------------
@@ -1231,6 +1229,17 @@ private:
             z_edge,
             private_nh.param<std::string>("planar_prior_robust_kernel", "Huber"),
             private_nh.param<double>("planar_prior_robust_kernel_size", 1.0));
+        if (edge_log_.is_open()) {
+          Eigen::Isometry3d T_z = Eigen::Isometry3d::Identity();
+          T_z.translation().z() = z_target(0);
+          edge_cov::Mat6 C_z = edge_cov::Mat6::Zero(), I_z = edge_cov::Mat6::Zero();
+          C_z(5, 5) = planar_z_stddev * planar_z_stddev;
+          I_z(2, 2) = planar_info(0);
+          log_graph_edge("planar_z", keyframe->index, keyframe->index, keyframe->stamp.toSec(), keyframe->stamp.toSec(),
+                         true, T_z, C_z, I_z, Eigen::Matrix<bool,6,1>::Constant(false), 1.0, 0, 0,
+                         private_nh.param<std::string>("planar_prior_robust_kernel", "Huber"),
+                         private_nh.param<double>("planar_prior_robust_kernel_size", 1.0));
+        }
       }
 
       // fix the first node
@@ -1246,6 +1255,10 @@ private:
           anchor_node = graph_slam->add_se3_node(Eigen::Isometry3d::Identity());
           anchor_node->setFixed(true);
           anchor_edge = graph_slam->add_se3_edge(anchor_node, keyframe->node, Eigen::Isometry3d::Identity(), inf);
+          if (edge_log_.is_open())
+            log_graph_edge("anchor", -1, keyframe->index, keyframe->stamp.toSec(), keyframe->stamp.toSec(), true,
+                           Eigen::Isometry3d::Identity(), edge_cov::swap_blocks(edge_cov::Mat6(inf).inverse()), inf,
+                           Eigen::Matrix<bool,6,1>::Constant(false), 1.0, 0, 0, "NONE", 0.0);
         }
       }
       
@@ -1262,96 +1275,171 @@ private:
       // g2o EdgeSE3 order: [translation(0:2), rotation(3:5)]
       // ROS pose covariance order: [pos(0:2), att(3:5)] -> same mapping
       Eigen::MatrixXd information = Eigen::MatrixXd::Zero(6, 6);
+      bool cov_used = false;
       {
         // Use the fitness-score-based covariance stored from the scan-matching
         // odometry message (set in cloud_callback).  The covariance is in ROS
         // convention [trans(0:2), rot(3:5)] which matches g2o EdgeSE3 layout.
         // Fall back to fixed values when not available.
-        bool cov_used = false;
         if (keyframe->odom_scan2scan_cov) {
-          // odom_scan2scan_cov stores the accumulated relative covariance from the
-          // previous accepted vertex to this one (built via Adjoint recursion in
-          // scan_matching_odometry_nodelet, reset at every accepted vertex).
+          // odom_scan2scan_cov is the covariance of this scan relative to the
+          // previous accepted vertex, a left perturbation there (registration
+          // chain, scan_matching_odometry_nodelet / edge_covariance.hpp), i.e. in
+          // the frame of this edge's error (vertices: current, previous).
           // It already IS the relative covariance for this edge — no averaging needed.
           Eigen::Matrix<double,6,6> rel_cov = *keyframe->odom_scan2scan_cov;
 
-          // Numerical hygiene: enforce symmetry then PSD before any inversion.
-          rel_cov = 0.5 * (rel_cov + rel_cov.transpose());
-          {
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eig(rel_cov);
-            Eigen::Matrix<double,6,6> D = eig.eigenvalues().cwiseMax(1e-9).asDiagonal();
-            rel_cov = eig.eigenvectors() * D * eig.eigenvectors().transpose();
-          }
-
-          // Legacy-style clamp: keep translational and rotational variances in
-          // bounded ranges (same semantics as InformationMatrixCalculator), while
-          // preserving the current accumulated covariance pipeline.
-          Eigen::Matrix<double,6,1> diag = rel_cov.diagonal();
-          if (sm_edge_cov_clamp_) {
-            const double min_var_x = sm_edge_min_stddev_x_ * sm_edge_min_stddev_x_;
-            const double max_var_x = sm_edge_max_stddev_x_ * sm_edge_max_stddev_x_;
-            const double min_var_z = sm_edge_min_stddev_z_ * sm_edge_min_stddev_z_;
-            const double max_var_z = sm_edge_max_stddev_z_ * sm_edge_max_stddev_z_;
-            const double min_var_q = sm_edge_min_stddev_q_ * sm_edge_min_stddev_q_;
-            const double max_var_q = sm_edge_max_stddev_q_ * sm_edge_max_stddev_q_;
-
-            // X/Y use the horizontal clamp; Z (index 2) uses its own, looser
-            // clamp so weak radar elevation does not over-stiffen the chain.
-            for (int ii = 0; ii < 2; ++ii) {
-              diag(ii) = std::min(max_var_x, std::max(min_var_x, diag(ii)));
-            }
-            diag(2) = std::min(max_var_z, std::max(min_var_z, diag(2)));
-            for (int ii = 3; ii < 6; ++ii) {
-              diag(ii) = std::min(max_var_q, std::max(min_var_q, diag(ii)));
-            }
-          } else {
-            // Numerical floor only.
-            for (int ii = 0; ii < 3; ++ii) diag(ii) = std::max(diag(ii), 1e-4);
-            for (int ii = 3; ii < 6; ++ii) diag(ii) = std::max(diag(ii), 1e-6);
-          }
-
-          if (sm_edge_diagonal_only_) {
-            // More stable for online operation: match legacy diagonal weighting
-            // and avoid strong cross-correlation terms moving old vertices.
-            information.setZero();
-            for (int ii = 0; ii < 6; ++ii) {
-              information(ii, ii) = 1.0 / diag(ii);
-            }
-          } else {
-            // Keep full covariance path if requested.
-            rel_cov.diagonal() = diag;
-            rel_cov = 0.5 * (rel_cov + rel_cov.transpose());
-            {
-              Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eig(rel_cov);
-              Eigen::Matrix<double,6,6> D = eig.eigenvalues().cwiseMax(1e-9).asDiagonal();
-              rel_cov = eig.eigenvectors() * D * eig.eigenvectors().transpose();
-            }
-            information = rel_cov.inverse().eval();
-          }
+          // Upper bounds only (no floors), full or diagonal per
+          // sm_edge_diagonal_only (edge_covariance.hpp).
+          Eigen::Matrix<bool,6,1> bound;
+          information = edge_cov::sm_edge_information(
+              rel_cov, sm_edge_cov_clamp_,
+              {sm_edge_max_stddev_x_, sm_edge_max_stddev_z_, sm_edge_max_stddev_q_},
+              sm_edge_diagonal_only_, &bound);
+          for (int ii = 0; ii < 6; ++ii) n_sm_edge_bound_[ii] += bound(ii);
           cov_used = true;
         }
+        ++n_sm_edges_;
         if (!cov_used) {
-          // Fallback constant noise model, derived from the same sm_edge_*
-          // stddev clamps so a missing per-scan covariance does not silently
-          // inject an over-confident 1e4/1e6 edge (5 mm / 0.06 deg per step).
-          const double info_x = 1.0 / (sm_edge_min_stddev_x_ * sm_edge_min_stddev_x_);
-          const double info_z = 1.0 / (sm_edge_min_stddev_z_ * sm_edge_min_stddev_z_);
-          const double info_q = 1.0 / (sm_edge_min_stddev_q_ * sm_edge_min_stddev_q_);
+          // No front-end covariance (first scans only): the weakest edge the
+          // upper bounds allow.
+          ++n_sm_edges_fallback_;
+          const double info_x = 1.0 / (sm_edge_max_stddev_x_ * sm_edge_max_stddev_x_);
+          const double info_z = 1.0 / (sm_edge_max_stddev_z_ * sm_edge_max_stddev_z_);
+          const double info_q = 1.0 / (sm_edge_max_stddev_q_ * sm_edge_max_stddev_q_);
           information(0,0) = information(1,1) = info_x;  // horizontal translation
           information(2,2) = info_z;                     // vertical translation
           information(3,3) = information(4,4) = information(5,5) = info_q;  // rotation
         }
+        ROS_INFO_STREAM_THROTTLE(30.0, "[sm_edge] edges " << n_sm_edges_ << ", no covariance "
+          << n_sm_edges_fallback_ << ", at upper bound [x y z rx ry rz] " << n_sm_edge_bound_[0] << ' '
+          << n_sm_edge_bound_[1] << ' ' << n_sm_edge_bound_[2] << ' ' << n_sm_edge_bound_[3] << ' '
+          << n_sm_edge_bound_[4] << ' ' << n_sm_edge_bound_[5]);
       }
-      if (use_gtsam_) {
-        // GTSAM BetweenFactor<Pose3>(k1,k2,measurement): measurement = k1⁻¹·k2
-        // Must match g2o edge direction: new→old with rel = new⁻¹·old
-        gtsam_graph_->add_se3_edge(keyframe->index, prev_keyframe->index, relative_pose, information);
-      } else {
-        auto edge = graph_slam->add_se3_edge(keyframe->node, prev_keyframe->node, relative_pose, information);
-        graph_slam->add_robust_kernel(edge, private_nh.param<std::string>("odometry_edge_robust_kernel", "NONE"), private_nh.param<double>("odometry_edge_robust_kernel_size", 1.0));
+
+      // x_rio odometry edge information: relative SE3 between consecutive
+      // keyframe nodes derived from the x_rio EKF pose, capturing both
+      // Doppler-corrected translation and IMU-integrated rotation.  Computed
+      // before the SM edge is added because the two may be fused
+      // (odometry_edge_fusion); the edge itself is added below.  The buffers
+      // keep every sample from the previous keyframe on however far the graph
+      // runs behind (xrio_keep_from_), so the covariance does not depend on
+      // when this flush runs.
+      const bool add_xrio_edge = enable_xrio_edge_ && keyframe->xrio_pose && prev_keyframe->xrio_pose;
+      Eigen::Isometry3d T_rel = Eigen::Isometry3d::Identity();
+      Eigen::MatrixXd info_xrio = Eigen::MatrixXd::Identity(6, 6);
+      bool xrio_cov_used = false;
+      edge_cov::Mat6 xrio_cov_lie_logged = edge_cov::Mat6::Zero();  // graph_edge_log only
+      int xrio_n_drift_logged = 0;
+      if (add_xrio_edge) {
+        T_rel = (*prev_keyframe->xrio_pose).inverse() * (*keyframe->xrio_pose);
+
+        // Build information matrix from the x_rio EKF covariance when
+        // available; otherwise fall back to the fixed launch-file stddevs.
+        if (keyframe->xrio_cov && prev_keyframe->xrio_cov) {
+          // Relative covariance of T_{K n} as a right perturbation at the current
+          // vertex (the edge's error frame): the /rio/odom_drift increments
+          // compounded with Ad(T_step^-1), plus the anchor velocity error
+          // integrated over the interval and the translational random walk
+          // (edge_cov::accumulate_xrio_drift_cov).
+          const double t0 = prev_keyframe->stamp.toSec();
+          const double t1 = keyframe->stamp.toSec();
+          const Eigen::Matrix3d Sv = xrio_velocity_cov_at(t0);
+          Eigen::Matrix<double,6,6> rel_cov_lie;
+          int n_drift = 0;
+          {
+            std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
+            rel_cov_lie = edge_cov::accumulate_xrio_drift_cov(xrio_drift_queue_, t0, t1, Sv, &n_drift,
+                                                              xrio_edge_horizontal_density_,
+                                                              xrio_edge_vertical_density_);
+          }
+
+          // Final PSD clamp guards numerical drift.
+          {
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eig(rel_cov_lie);
+            Eigen::Matrix<double,6,6> D = eig.eigenvalues().cwiseMax(1e-10).asDiagonal();
+            rel_cov_lie = eig.eigenvectors() * D * eig.eigenvectors().transpose();
+          }
+          xrio_cov_lie_logged = rel_cov_lie;
+          xrio_n_drift_logged = n_drift;
+
+          // Convert from Lie layout [phi(0:2), rho(3:5)] to ROS/g2o EdgeSE3 layout
+          // [trans(0:2), rot(3:5)] for the information matrix inversion.
+          Eigen::Matrix<double,6,6> rel_cov_ros = Eigen::Matrix<double,6,6>::Zero();
+          rel_cov_ros.block<3,3>(0,0) = rel_cov_lie.block<3,3>(3,3);  // trans-trans
+          rel_cov_ros.block<3,3>(0,3) = rel_cov_lie.block<3,3>(3,0);  // trans-rot
+          rel_cov_ros.block<3,3>(3,0) = rel_cov_lie.block<3,3>(0,3);  // rot-trans
+          rel_cov_ros.block<3,3>(3,3) = rel_cov_lie.block<3,3>(0,0);  // rot-rot
+
+          if (n_drift > 0) {
+            info_xrio = rel_cov_ros.inverse().eval();
+            xrio_cov_used = true;
+          } else {
+            NODELET_WARN_THROTTLE(5.0, "x_rio edge: no /rio/odom_drift samples in [%.3f, %.3f]; "
+                                       "using the fixed stddevs", t0, t1);
+          }
+        }
+        if (!xrio_cov_used) {
+          // Fallback to fixed launch-file stddevs
+          info_xrio = Eigen::MatrixXd::Identity(6, 6);
+          info_xrio.block<3,3>(0,0) *=
+              1.0 / (xrio_edge_trans_stddev_ * xrio_edge_trans_stddev_);
+          info_xrio.block<3,3>(3,3) *=
+              1.0 / (xrio_edge_rot_stddev_ * xrio_edge_rot_stddev_);
+        }
       }
-      writeEdge({prev_keyframe->index, keyframe->index}, relative_pose.inverse(), information);
-      
+
+      // Fusion of the two odometry edges (edge_cov::OdomEdgeFusion): their
+      // information is scaled by (w_sm, w_xrio); only when both carry their own
+      // covariance.  An edge whose weight is 0 is exported but not added.
+      double w_sm = 1.0, w_xrio = 1.0;
+      if (odom_edge_fusion_ != edge_cov::OdomEdgeFusion::Independent && enable_sm_edge_ && cov_used && xrio_cov_used) {
+        std::tie(w_sm, w_xrio) = edge_cov::odom_edge_weights(
+            odom_edge_fusion_, edge_cov::Mat6(information), edge_cov::Mat6(info_xrio),
+            relative_pose.inverse().matrix());
+        information *= w_sm;
+        info_xrio *= w_xrio;
+        ++n_odom_edges_fused_;
+        sum_w_sm_ += w_sm;
+        ROS_INFO_STREAM_THROTTLE(30.0, "[odometry_edge_fusion] intervals fused " << n_odom_edges_fused_
+          << ", mean SM weight " << sum_w_sm_ / n_odom_edges_fused_);
+      }
+
+      // enable_sm_edge false (an x_rio-only back end): the edge is neither added
+      // nor exported; the keyframes are the same.
+      if (enable_sm_edge_ && w_sm > 0.0) {
+        if (use_gtsam_) {
+          // GTSAM BetweenFactor<Pose3>(k1,k2,measurement): measurement = k1⁻¹·k2
+          // Must match g2o edge direction: new→old with rel = new⁻¹·old
+          gtsam_graph_->add_se3_edge(keyframe->index, prev_keyframe->index, relative_pose, information);
+        } else {
+          auto edge = graph_slam->add_se3_edge(keyframe->node, prev_keyframe->node, relative_pose, information);
+          graph_slam->add_robust_kernel(edge, private_nh.param<std::string>("odometry_edge_robust_kernel", "NONE"),
+                                        private_nh.param<double>("odometry_edge_robust_kernel_size", 1.0) * std::sqrt(w_sm));
+        }
+      }
+      if (enable_sm_edge_)
+        writeEdge({prev_keyframe->index, keyframe->index}, relative_pose.inverse(), information);
+      if (edge_log_.is_open()) {
+        // The covariance before the upper bounds and the bound flags, recomputed
+        // with the same inputs as above.
+        Eigen::Matrix<bool,6,1> bound = Eigen::Matrix<bool,6,1>::Constant(false);
+        edge_cov::Mat6 C_sm;
+        if (cov_used) {
+          edge_cov::sm_edge_information(*keyframe->odom_scan2scan_cov, sm_edge_cov_clamp_,
+                                        {sm_edge_max_stddev_x_, sm_edge_max_stddev_z_, sm_edge_max_stddev_q_},
+                                        sm_edge_diagonal_only_, &bound);
+          C_sm = edge_cov::swap_blocks(*keyframe->odom_scan2scan_cov);
+        } else {
+          C_sm = edge_cov::swap_blocks(edge_cov::Mat6(information).inverse());
+        }
+        log_graph_edge(cov_used ? "sm" : "sm_fallback", keyframe->index, prev_keyframe->index,
+                       keyframe->stamp.toSec(), prev_keyframe->stamp.toSec(), enable_sm_edge_ && w_sm > 0.0,
+                       relative_pose, C_sm, information, bound, w_sm, keyframe->n_odom_msgs, 0,
+                       private_nh.param<std::string>("odometry_edge_robust_kernel", "NONE"),
+                       private_nh.param<double>("odometry_edge_robust_kernel_size", 1.0) * std::sqrt(w_sm));
+      }
+
 
       if (enable_preintegration){
         // Add Preintegration edge
@@ -1374,77 +1462,30 @@ private:
         }
       }
 
-      // x_rio odometry edge: relative SE3 between consecutive keyframe nodes
-      // derived from the x_rio EKF pose, capturing both Doppler-corrected
-      // translation and IMU-integrated rotation.  The queue is bounded
-      // (~600 msgs) so there is no memory growth.
-      if (enable_xrio_edge_ && keyframe->xrio_pose && prev_keyframe->xrio_pose) {
-        const Eigen::Isometry3d T_rel =
-            (*prev_keyframe->xrio_pose).inverse() * (*keyframe->xrio_pose);
-
-        // Build information matrix from the x_rio EKF covariance when
-        // available; otherwise fall back to the fixed launch-file stddevs.
-        Eigen::MatrixXd info_xrio = Eigen::MatrixXd::Identity(6, 6);
-        bool xrio_cov_used = false;
-        if (keyframe->xrio_cov && prev_keyframe->xrio_cov) {
-          // ── Step-by-step accumulated xrio covariance ─────────────────────
-          // Walk the buffered x_rio odometry queue between the two keyframe
-          // timestamps and accumulate the right-perturbation SE(3) covariance
-          // step-by-step via the Adjoint recursion:
-          //
-          //   Sigma_incr = PSD( rightLieCov(T_{k+1}) - rightLieCov(T_k) )
-          //   Sigma_acc  = Sigma_incr + Ad(T_step) * Sigma_acc * Ad(T_step)^T
-          //
-          // This correctly handles Doppler measurement updates (which reduce
-          // the absolute covariance between keyframes) and avoids the
-          // pure-propagation assumption of the two-endpoint subtraction formula.
-          // It mirrors exactly OdomBuffer::accumulateCov in the accumulator.
-          const double t0 = prev_keyframe->stamp.toSec();
-          const double t1 = keyframe->stamp.toSec();
-          Eigen::Matrix<double,6,6> rel_cov_lie = accumulate_xrio_cov(t0, t1);
-
-          // PSD clamp (already done per-step, but a final clamp guards numerical drift)
-          {
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double,6,6>> eig(rel_cov_lie);
-            Eigen::Matrix<double,6,6> D = eig.eigenvalues().cwiseMax(1e-6).asDiagonal();
-            rel_cov_lie = eig.eigenvectors() * D * eig.eigenvectors().transpose();
+      // x_rio odometry edge (information computed above, before the SM edge).
+      if (add_xrio_edge) {
+        if (w_xrio > 0.0) {
+          if (use_gtsam_) {
+            gtsam_graph_->add_se3_edge(prev_keyframe->index, keyframe->index, T_rel, info_xrio);
+          } else {
+            auto edge_xrio = graph_slam->add_se3_edge(
+                prev_keyframe->node, keyframe->node, T_rel, info_xrio);
+            graph_slam->add_robust_kernel(
+                edge_xrio,
+                private_nh.param<std::string>("xrio_edge_robust_kernel", "Huber"),
+                private_nh.param<double>("xrio_edge_robust_kernel_size", 1.0) * std::sqrt(w_xrio));
           }
-
-          // Convert from Lie layout [phi(0:2), rho(3:5)] to ROS/g2o EdgeSE3 layout
-          // [trans(0:2), rot(3:5)] for the information matrix inversion.
-          Eigen::Matrix<double,6,6> rel_cov_ros = Eigen::Matrix<double,6,6>::Zero();
-          rel_cov_ros.block<3,3>(0,0) = rel_cov_lie.block<3,3>(3,3);  // trans-trans
-          rel_cov_ros.block<3,3>(0,3) = rel_cov_lie.block<3,3>(3,0);  // trans-rot
-          rel_cov_ros.block<3,3>(3,0) = rel_cov_lie.block<3,3>(0,3);  // rot-trans
-          rel_cov_ros.block<3,3>(3,3) = rel_cov_lie.block<3,3>(0,0);  // rot-rot
-
-          // Diagonal floors
-          for (int ii = 0; ii < 3; ++ii) rel_cov_ros(ii, ii) = std::max(rel_cov_ros(ii, ii), 1e-4);
-          for (int ii = 3; ii < 6; ++ii) rel_cov_ros(ii, ii) = std::max(rel_cov_ros(ii, ii), 1e-6);
-
-          info_xrio = rel_cov_ros.inverse().eval();
-          xrio_cov_used = true;
-        }
-        if (!xrio_cov_used) {
-          // Fallback to fixed launch-file stddevs
-          info_xrio = Eigen::MatrixXd::Identity(6, 6);
-          info_xrio.block<3,3>(0,0) *=
-              1.0 / (xrio_edge_trans_stddev_ * xrio_edge_trans_stddev_);
-          info_xrio.block<3,3>(3,3) *=
-              1.0 / (xrio_edge_rot_stddev_ * xrio_edge_rot_stddev_);
-        }
-        if (use_gtsam_) {
-          gtsam_graph_->add_se3_edge(prev_keyframe->index, keyframe->index, T_rel, info_xrio);
-        } else {
-          auto edge_xrio = graph_slam->add_se3_edge(
-              prev_keyframe->node, keyframe->node, T_rel, info_xrio);
-          graph_slam->add_robust_kernel(
-              edge_xrio,
-              private_nh.param<std::string>("xrio_edge_robust_kernel", "Huber"),
-              private_nh.param<double>("xrio_edge_robust_kernel_size", 1.0));
         }
         // Write xrio edge to g2o file so it appears in the exported pose graph
         writeEdge({prev_keyframe->index, keyframe->index}, T_rel, info_xrio);
+        if (edge_log_.is_open())
+          log_graph_edge(xrio_cov_used ? "xrio" : "xrio_fixed", prev_keyframe->index, keyframe->index,
+                         prev_keyframe->stamp.toSec(), keyframe->stamp.toSec(), w_xrio > 0.0, T_rel,
+                         xrio_cov_used ? xrio_cov_lie_logged
+                                       : edge_cov::swap_blocks(edge_cov::Mat6(info_xrio).inverse()),
+                         info_xrio, Eigen::Matrix<bool,6,1>::Constant(false), w_xrio, keyframe->n_odom_msgs,
+                         xrio_n_drift_logged, private_nh.param<std::string>("xrio_edge_robust_kernel", "Huber"),
+                         private_nh.param<double>("xrio_edge_robust_kernel_size", 1.0) * std::sqrt(w_xrio));
       }
 
       // Doppler velocity edge: soft translation constraint from radar ego-velocity
@@ -1487,6 +1528,13 @@ private:
     read_until.frame_id = "/filtered_points";
     read_until_pub.publish(read_until);
 
+    // The last keyframe taken is the previous keyframe of the next x_rio
+    // edge: the x_rio buffers keep everything from it on.
+    {
+      std::lock_guard<std::mutex> lock(xrio_odom_mutex_);
+      xrio_keep_from_ = keyframe_queue[num_processed]->stamp.toSec() - kXrioKeepMargin;
+    }
+
     keyframe_queue.erase(keyframe_queue.begin(), keyframe_queue.begin() + num_processed + 1);
     return true;
   }
@@ -1498,9 +1546,16 @@ private:
    */
   void optimization_timer_callback(const ros::TimerEvent& event) {
     std::lock_guard<std::mutex> lock(main_thread_mutex);
+    // whole update cycle, counted only when it has work (count: keyframes added)
+    rio::TimingLog::Scope timed_cycle(timing_, "cycle", ros::Time::now().toSec());
+    const auto t_flush = rio::TimingLog::now();
 
     // add keyframes_ and floor coeffs in the queues to the pose graph
     bool keyframe_updated = flush_keyframe_queue();
+    if (keyframe_updated && !new_keyframes.empty()) {
+      timing_.record("flush", t_flush, new_keyframes.back()->stamp.toSec(), static_cast<long>(new_keyframes.size()));
+      timed_cycle.setCount(static_cast<long>(new_keyframes.size()));
+    }
 
     if(!keyframe_updated) {
       std_msgs::Header read_until;
@@ -1514,10 +1569,12 @@ private:
     if (use_gtsam_) {
       // GTSAM mode: GPS and barometer edges not supported; skip flushing.
       if(!keyframe_updated) {
+        timed_cycle.cancel();
         return;
       }
     } else {
       if(!keyframe_updated & !flush_gps_queue() & !flush_barometer_queue()) {
+        timed_cycle.cancel();
         return;
       }
     }
@@ -1529,7 +1586,10 @@ private:
     // keyframes. Set max_keyframes_per_update:=1 (with reg_num_threads:=1 and a
     // frozen front end) when a reproducible run is required.
     if(private_nh.param<bool>("enable_loop_closure", false)){
+      const auto t_detect = rio::TimingLog::now();
+      const long n_new = static_cast<long>(new_keyframes.size());
       std::vector<Loop::Ptr> loops = loop_detector->detect(keyframes, new_keyframes, *graph_slam);
+      timing_.record("loop_detect", t_detect, ros::Time::now().toSec(), n_new);
     }
 
     // Copy "new_keyframes_" to vector  "keyframes_", "new_keyframes_" was used for loop detaction
@@ -1618,14 +1678,18 @@ private:
         const int iters = is_loop ? full_solve_iterations_ : full_solve_iterations_periodic_;
         NODELET_INFO("Full-graph solve (%d iters) [%s]", iters,
                      is_loop ? "loop closure" : "periodic");
+        const auto t_full = rio::TimingLog::now();
         graph_slam->optimize_full_graph(iters);
+        timing_.record(is_loop ? "full_solve_loop" : "full_solve_periodic", t_full, now.toSec(), iters);
         loop_closure_needs_full_solve_ = false;
         last_full_solve_time_ = now;
         cycles_since_full_solve_ = 0;
       }
 
       // ---- Main optimisation (sliding window or full graph) ----
+      const auto t_window = rio::TimingLog::now();
       graph_slam->sliding_window_optimize(num_iterations);
+      timing_.record("window_solve", t_window, now.toSec(), num_iterations);
     }
 
     clock_t end_ms = clock();
@@ -1856,6 +1920,13 @@ private:
         graph_slam->add_robust_kernel(edge, private_nh.param<std::string>("loop_closure_edge_robust_kernel", "NONE"), private_nh.param<double>("loop_closure_edge_robust_kernel_size", 1.0));
       }
       writeEdge({indexFrom, indexTo}, poseBetween, information_matrix);
+      if (edge_log_.is_open())
+        log_graph_edge("loop", indexFrom, indexTo, keyframes[indexFrom]->stamp.toSec(),
+                       keyframes[indexTo]->stamp.toSec(), true, poseBetween,
+                       edge_cov::swap_blocks(edge_cov::Mat6(information_matrix).inverse()), information_matrix,
+                       Eigen::Matrix<bool,6,1>::Constant(false), 1.0, 0, 0,
+                       private_nh.param<std::string>("loop_closure_edge_robust_kernel", "NONE"),
+                       private_nh.param<double>("loop_closure_edge_robust_kernel_size", 1.0));
     }
     loop_detector->loopIndexQueue.clear();
     loop_detector->loopPoseQueue.clear();
@@ -1891,6 +1962,22 @@ private:
       pgSaveStream << " " << information(i, i);
     }
     pgSaveStream << std::endl;
+  }
+
+  // One row of graph_edge_log (columns in onInit).
+  void log_graph_edge(const char* type, int v0, int v1, double stamp0, double stamp1, bool added,
+                      const Eigen::Isometry3d& T, const edge_cov::Mat6& C_lie, const Eigen::MatrixXd& info_ros,
+                      const Eigen::Matrix<bool,6,1>& bound, double weight, int n_odom_msgs, int n_drift,
+                      const std::string& kernel, double kernel_size) {
+    const Eigen::Vector3d t = T.translation();
+    const Eigen::Quaterniond q(T.rotation());
+    edge_log_ << type << ',' << v0 << ',' << v1 << ',' << stamp0 << ',' << stamp1 << ',' << int(added) << ','
+              << t.x() << ',' << t.y() << ',' << t.z() << ',' << q.x() << ',' << q.y() << ',' << q.z() << ',' << q.w();
+    for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) edge_log_ << ',' << C_lie(r, c);
+    for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) edge_log_ << ',' << info_ros(r, c);
+    for (int k = 0; k < 6; ++k) edge_log_ << ',' << int(bound(k));
+    edge_log_ << ',' << weight << ',' << n_odom_msgs << ',' << n_drift << ',' << kernel << ',' << kernel_size << '\n';
+    edge_log_.flush();
   }
 
   /**
@@ -2393,6 +2480,8 @@ private:
       ROS_INFO("Optimized edges have been output!");
     }
     else if (str_msg.data == "time") {
+      timing_.flush();
+      loop_detector->timing.flush();
       if (loop_detector->pf_time.size() > 0) {
         std::sort(loop_detector->pf_time.begin(), loop_detector->pf_time.end());
         double median = loop_detector->pf_time.at(floor((double)loop_detector->pf_time.size() / 2));
@@ -2427,6 +2516,7 @@ private:
 
   std::unique_ptr<message_filters::Subscriber<nav_msgs::Odometry>> odom_sub;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>> cloud_sub;
+  SyncDropCounter odom_drops_, cloud_drops_;
   std::unique_ptr<message_filters::Synchronizer<ApproxSyncPolicy>> sync;
 
   ros::Subscriber barometer_sub;
@@ -2473,21 +2563,39 @@ private:
 
   // x_rio odometry edge
   bool enable_xrio_edge_ = false;
+  bool enable_sm_edge_ = true;         // scan-matching edge between consecutive keyframes
+  bool xrio_vertex_trigger_ = true;    // x_rio may create vertices (secondary trigger)
+  bool use_xrio_pose_ = false;         // x_rio pose read per frame (x_rio edge or trigger)
   double xrio_edge_trans_stddev_ = 0.5;
   double xrio_edge_rot_stddev_   = 0.1;
+  double xrio_edge_horizontal_density_ = 0.0;  // [m/sqrt(s)]
+  double xrio_edge_vertical_density_   = 0.0;  // [m/sqrt(s)]
   // Scan-matching edge covariance clamp (legacy InformationMatrixCalculator-style bounds)
   bool sm_edge_cov_clamp_ = true;
   bool sm_edge_diagonal_only_ = true;
-  double sm_edge_min_stddev_x_ = 0.1;
   double sm_edge_max_stddev_x_ = 5.0;
-  double sm_edge_min_stddev_z_ = 0.1;   // separate vertical clamp (poor radar elevation)
-  double sm_edge_max_stddev_z_ = 5.0;
-  double sm_edge_min_stddev_q_ = 0.05;
+  double sm_edge_max_stddev_z_ = 5.0;   // separate vertical bound (poor radar elevation)
   double sm_edge_max_stddev_q_ = 0.2;
+  // SM edge counters reported in the throttled [sm_edge] line: edges, edges
+  // without a front-end covariance, and per-DoF upper-bound hits [t; r].
+  long n_sm_edges_ = 0, n_sm_edges_fallback_ = 0;
+  long n_sm_edge_bound_[6] = {0, 0, 0, 0, 0, 0};
+  edge_cov::OdomEdgeFusion odom_edge_fusion_ = edge_cov::OdomEdgeFusion::Independent;
+  long n_odom_edges_fused_ = 0;
+  double sum_w_sm_ = 0.0;
   double loop_closure_info_scale_ = 0.1;
   ros::Subscriber xrio_odom_sub_;
   std::mutex xrio_odom_mutex_;
   std::deque<nav_msgs::OdometryConstPtr> xrio_odom_queue_;
+  std::deque<edge_cov::XrioDriftSample> xrio_drift_queue_;  // guarded by xrio_odom_mutex_
+  // The x_rio buffers keep every sample from this stamp on (plus the last one
+  // before it): the stamp of the previous keyframe of the next x_rio edge the
+  // graph will build, minus kXrioKeepMargin (the velocity covariance takes the
+  // nearest /rio/odom message within 0.5 s).  +inf before the first keyframe:
+  // count bound only.  Guarded by xrio_odom_mutex_.
+  static constexpr double kXrioKeepMargin = 1.0;
+  double xrio_keep_from_ = std::numeric_limits<double>::infinity();
+  ros::Subscriber xrio_drift_sub_;
 
   // Raw cloud buffer for use_raw_cloud_for_map mode
   bool use_raw_cloud_for_map_ = false;
@@ -2589,6 +2697,12 @@ private:
   pcl::KdTreeFLANN<PointT>::Ptr kdtreeHistoryKeyPoses;
 
   std::vector<double> opt_time;
+  // Wall-clock time per graph update cycle and its steps (keyframe flush, loop search, full and window solves)
+  rio::TimingLog timing_{"graph"};
+
+  // Per-edge log (graph_edge_log) and the scan-matching messages counted for it
+  std::ofstream edge_log_;
+  int n_odom_msgs_since_keyframe_ = 0;
 
   // g2o pose graph export
   std::fstream pgSaveStream;

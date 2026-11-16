@@ -12,6 +12,7 @@
 #include <radar_graph_slam/graph_slam.hpp>
 #include <radar_graph_slam/information_matrix_calculator.hpp>
 #include <scan_context/Scancontext.h>
+#include <rio_utils/timing_log.h>
 
 #include <g2o/types/slam3d/vertex_se3.h>
 
@@ -77,6 +78,8 @@ public:
 
 private:
   std::vector<KeyFrame::Ptr> find_candidates(const std::vector<KeyFrame::Ptr>& keyframes, const KeyFrame::Ptr& new_keyframe) const;
+  // Current pose of a keyframe in the graph (external lookup if set, else the g2o vertex).
+  Eigen::Isometry3d keyframe_estimate(const KeyFrame::Ptr& keyframe) const;
   cv::Mat getColorImage(cv::Mat &desc);
   typedef std::tuple<u_char, u_char, u_char> Color;
   std::map<uint32_t, Color> _argmax_to_rgb;
@@ -108,6 +111,8 @@ private:
 
   double max_baro_difference;
   double max_yaw_difference;
+  bool guess_identity_;             // loop registration started from identity
+  bool guess_graph_;                // ... and/or from the two keyframes' graph estimates
   
   double fitness_score_max_range;  // maximum allowable distance between corresponding points
   double fitness_score_thresh;     // threshold for scan matching
@@ -154,6 +159,8 @@ public:
   clock_t end_ms_sc;
   clock_t start_ms_oc;
   clock_t end_ms_oc;
+  // Wall-clock time per new keyframe (whole search), candidate filter, Scan Context search and loop registration
+  rio::TimingLog timing{"loop_closure"};
   std::unique_ptr<image_transport::ImageTransport> image_transport;
   image_transport::Publisher pub_cur_sc;
   image_transport::Publisher pub_pre_sc;

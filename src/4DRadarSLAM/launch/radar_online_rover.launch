@@ -15,7 +15,7 @@
 <launch>
 
   <!-- ==================================================================
-       KEY SETTINGS  —  the parameters normally tuned per sequence
+       KEY SETTINGS
   ================================================================== -->
 
   <!-- Sequence directory: holds the raw bag, radar{0,1,2}_config.yaml and ground_truth.tum -->
@@ -28,8 +28,12 @@
   <!-- Multi-radar ablation knobs.
        registration_method : FAST_APDGICP = per-point spherical sensor covariance,
                              FAST_GICP    = uniform per-point covariance.
-       radar_topics        : subset of radars fused into the accumulated cloud;
-                             n_radar must match its length.
+       radar_topics        : subset of radars used, both in x_rio's Doppler update
+                             and in the accumulated cloud (only these are converted
+                             to /radarN/scan). Keep n_radar 3: x_rio slot N is
+                             always radar N, and the accumulator takes radar N's
+                             parameters and /rio/state slot from the number in
+                             the topic, e.g. radar_topics:='["/radar2"]' = front only.
        estimate_extrinsics : online radar-to-IMU extrinsic estimation in x_rio;
                              when false the static radar_N_pos/rpy below are used. -->
   <arg name="registration_method" default="FAST_APDGICP"/>
@@ -39,8 +43,10 @@
 
   <arg name="enable_loop_closure"  default="true"/>
   <arg name="use_traj_cov"         default="true"/>      <!-- uncertainty-aware accumulation -->
-  <arg name="enable_localizability_info"  default="true"/>   <!-- localizability-weighted SM edges -->
-  <arg name="enable_localizability_gate"    default="true"/> <!-- localizability gate on loop candidates -->
+  <arg name="enable_localizability_info"  default="true"/>   <!-- localizability Hessian per keyframe (loop gate) -->
+  <arg name="localizability_mode"         default="full"/>   <!-- SM registration covariance: iso | diag | full | full_M -->
+  <arg name="odometry_edge_fusion"        default="independent"/>   <!-- SM and x_rio edges of one interval: independent | ci | ci_half -->
+  <arg name="enable_localizability_gate"    default="false"/> <!-- localizability gate on loop candidates -->
   <arg name="use_gtsam"                      default="false"/> <!-- false = g2o sliding window -->
 
   <arg name="enable_rviz"          default="true"/>
@@ -49,9 +55,14 @@
   <arg name="enable_ground_truth"    default="true"/>
   <arg name="ground_truth_tum_file"  default="$(arg data_path)ground_truth.tum"/>
 
-  <!-- Registration/optimisation threading. >1 makes runs NON-REPRODUCIBLE
-       (OpenMP reduction order, load-dependent batch sizes). Set all three to 1
-       for bit-exact repeat runs. -->
+  <!-- Registration threads and keyframes per graph update. Registration is
+       deterministic at a fixed thread count (static OpenMP schedules, per-thread
+       sums added in thread order), so more than one thread does not by itself
+       change results. Runs differ when processing falls behind the data: the
+       number of keyframes per graph update and the order of the scan-matching
+       and graph callbacks then depend on timing. For bit-exact repeat runs,
+       replay a recorded front end with a fixed thread count,
+       max_keyframes_per_update 1 and a bag rate at which nothing backs up. -->
   <arg name="reg_num_threads_sm"            default="3"/>
   <arg name="reg_num_threads_loop"          default="3"/>
   <arg name="max_keyframes_per_update"      default="50"/>
@@ -62,7 +73,7 @@
   <arg name="raw_bag"      default="data_ros1_radaronly.bag"/>
   <arg name="radar_bag"    default="accumulated_bags/radar_4dradarslam_cov_125s.bag"/>
   <arg name="bag_skip"     default="0"/>
-  <arg name="pub_delay"    default="0"/>
+  <arg name="pub_delay"    default="5"/>   <!-- [s]: x_rio subscribes before the first IMU sample (T_init window) -->
   <arg name="times_file"   default="$(arg data_path)PCD/times.txt"/>
 
   <!-- x_rio radar calibration YAMLs, one per radar -->
@@ -93,14 +104,16 @@
        changing this. -->
   <arg name="max_r_cond"              default="1.0e3"/>
 
-  <!-- Gyro-bias handling; sm_yaw_aiding lets scan-match yaw drive the bias online -->
+  <!-- Gyro-bias handling. Raise sigma_b_w_deg when sm_yaw_aiding_enabled:=true so
+       scan-match yaw can drive the bias online. -->
   <arg name="b_0_w_z_deg" default="0"/>              <!-- gyro-z bias init [deg/s] -->
-  <arg name="sigma_b_w_deg"          default="0.003"/>
+  <arg name="sigma_b_w_deg"          default="0.0003"/>
   <arg name="noise_psd_b_w_deg"      default="0.000005"/>
-  <arg name="T_init"      default="12"/>             <!-- static gyro-calibration window [s]; 0 = off -->
+  <arg name="T_init"/>   <!-- static gyro-calibration window [s]: the start-up standstill of the
+                               sequence, so it has no default and is set per run -->
   <arg name="calib_gyro"  default="true"/>
   <arg name="radar_correct_yaw" default="false"/>    <!-- false = yaw rides on the gyro alone -->
-  <arg name="sm_yaw_aiding_enabled"  default="true"/>
+  <arg name="sm_yaw_aiding_enabled"  default="false"/>
   <arg name="sm_yaw_aiding_sigma_deg" default="1.0"/>
   <arg name="sm_yaw_aiding_min_speed" default="1.0"/>  <!-- [m/s] aid only above this speed -->
 
@@ -132,8 +145,6 @@
        Only 1.0 is a physical claim. -->
   <arg name="traj_cov_scale"       default="1.0"/>
   <arg name="cov_aware_downsample" default="true"/>
-  <arg name="clamp_traj_cov"        default="false"/>
-  <arg name="traj_cov_clamp_factor" default="5.0"/>
 
   <!-- ==================================================================
        SCAN MATCHING
@@ -141,19 +152,24 @@
   <arg name="keyframe_delta_trans" default="1.0"/>
   <arg name="keyframe_delta_angle" default="0.2"/>
   <arg name="trigger_mode"         default="self"/>
-  <!-- both = scan matching or x_rio may create a vertex; xrio_only = x_rio only -->
+  <!-- both = scan matching or x_rio may create a vertex; xrio_only = x_rio only;
+       sm_only = scan matching only -->
   <arg name="vertex_trigger_source" default="xrio_only"/>
 
   <!-- Scale on the ICP fitness score before conversion to per-step variance.
-       Smaller = more SM information in the pose graph. -->
-  <arg name="sm_fitness_cov_scale"  default="1"/>
+       Smaller = more SM information in the pose graph. Calibrated once per
+       platform against ground truth (median 6-DoF NEES of the SM edges). -->
+  <arg name="sm_fitness_cov_scale"  default="0.0052"/>
+  <arg name="sm_registration_log"   default=""/>    <!-- per-registration CSV path; empty = off -->
+  <arg name="graph_edge_log"        default=""/>    <!-- per-graph-edge CSV path; empty = off -->
   <!-- Scale GICP PLANE surface covariances to physical units [m^2] via squared
        local point spacing, making them commensurable with the sensor and
        trajectory covariance terms. -->
   <arg name="physical_surface_cov"  default="false"/>
   <arg name="surface_cov_scale"     default="1.0"/>
 
-  <!-- Localizability weighting. localizability_reg is the regulariser added to
+  <!-- Localizability weighting, diag mode only (full / full_M have neither
+       parameter). localizability_reg is the regulariser added to
        each normalised eigenvalue; localizability_strength is an exponent on the
        normalised factor (0 disables, 1 as derived). localizability_noise_sigma
        has NO effect - it cancels in the mean normalisation - and is kept only
@@ -166,8 +182,8 @@
   <!-- Cross-check each ICP result against the x_rio relative delta; substitute
        the x_rio delta when they disagree by more than the thresholds. -->
   <arg name="enable_xrio_thresholding" default="true"/>
-  <arg name="max_xrio_diff_trans"      default="0.1"/>  <!-- [m] -->
-  <arg name="max_xrio_diff_angle"      default="0.5"/>  <!-- [rad] -->
+  <arg name="max_xrio_diff_trans"      default="0.2"/>  <!-- [m] -->
+  <arg name="max_xrio_diff_angle"      default="0.05"/> <!-- [rad] -->
 
   <arg name="enable_floor_detection"  default="true"/>
   <arg name="floor_sensor_height"     default="0.5"/>
@@ -181,17 +197,20 @@
   <!-- ==================================================================
        POSE GRAPH
   ================================================================== -->
+  <!-- Scan-matching edge between consecutive keyframes (false: x_rio-only back end;
+       enable_xrio_edge false: scan-matching-only back end; the vertices do not change) -->
+  <arg name="enable_sm_edge"         default="true"/>
   <!-- Relative SE3 edge between consecutive keyframes from the x_rio EKF pose -->
   <arg name="enable_xrio_edge"       default="true"/>
   <arg name="xrio_edge_trans_stddev" default="0.1"/>   <!-- [m] -->
   <arg name="xrio_edge_rot_stddev"   default="0.07"/>  <!-- [rad] -->
 
-  <!-- Odometry-edge covariance clamps, decoupled from the loop-closure bounds -->
-  <arg name="sm_edge_min_stddev_x"          default="0.05"/>
-  <arg name="sm_edge_max_stddev_x"          default="0.5"/>
-  <arg name="sm_edge_min_stddev_q"          default="0.01"/>
-  <arg name="sm_edge_max_stddev_q"          default="0.1"/>
-  <arg name="sm_edge_min_stddev_z"          default="0.5"/>
+  <!-- Upper bounds on the odometry-edge standard deviations, decoupled from the
+       loop-closure bounds (no lower bounds). Same sanity caps as the other
+       platforms: they do not bind on calibrated edges and only set the weakest
+       edge used when a keyframe has no front-end covariance. -->
+  <arg name="sm_edge_max_stddev_x"          default="5.0"/>
+  <arg name="sm_edge_max_stddev_q"          default="1.0"/>
   <arg name="sm_edge_max_stddev_z"          default="2.0"/>
 
   <!-- Soft planar Z prior (barometer replacement) -->
@@ -231,11 +250,14 @@
   <arg name="accum_distance_thresh"         default="200.0"/>
   <!-- ICP fitness gate for accepting a Scan-Context candidate -->
   <arg name="historyKeyframeFitnessScore"          default="5"/>
+  <!-- Start of the loop registration: identity | graph (the two keyframes'
+       relative pose in the graph) | identity_and_graph (lower fitness kept) -->
+  <arg name="loop_closure_initial_guess"    default="identity_and_graph"/>
   <!-- Reject a candidate whose two keyframe poses differ in yaw by more than
        this [deg]; 360 disables the gate. -->
   <arg name="max_yaw_difference"      default="360"/>
   <!-- Information down-scaling of loop edges relative to odometry edges -->
-  <arg name="loop_closure_info_scale" default="0.05"/>
+  <arg name="loop_closure_info_scale" default="0.1"/>
   <arg name="loop_closure_edge_robust_kernel"      default="NONE"/>
   <arg name="loop_closure_edge_robust_kernel_size" default="1.0"/>
 
@@ -297,6 +319,10 @@
       <param name="sm_yaw_aiding/sigma_deg"         value="$(arg sm_yaw_aiding_sigma_deg)" type="double"/>
       <param name="sm_yaw_aiding/min_speed"         value="$(arg sm_yaw_aiding_min_speed)" type="double"/>
       <param name="drift_cov_carry_bias"            value="$(arg drift_cov_carry_bias)"   type="bool"/>
+      <!-- Gyro noise density [deg/sqrt(s)] (body x, y, z) of the relative attitude, for the
+           /rio/odom_drift covariance only (x_rio edge, accumulation); calibrated once for
+           this IMU against ground truth on the graph edges. noise_psd_w_deg stays the filter value. -->
+      <rosparam param="drift_noise_psd_w_deg">[0.197, 0.206, 0.204]</rosparam>
       <param name="log_nis" value="$(arg log_nis)" type="bool"/>
       <param name="nhc/enabled"        value="$(arg nhc_enabled)"        type="bool"/>
       <param name="nhc/sigma_lateral"  value="$(arg nhc_sigma_lateral)"  type="double"/>
@@ -368,6 +394,12 @@
       <param name="radar_2_elevation_var_deg" value="0.5"/>
       <param name="min_cov_eigenvalue" value="1e-12"/>  <!-- true eigenvalues are ~1e-8..5e-7 -->
       <param name="traj_cov_scale"     value="$(arg traj_cov_scale)"/>
+      <!-- Trajectory covariance terms the /rio/odom_drift increments miss, calibrated once per platform
+           against ground truth on the relative poses of two sequences (ages 0.1-3.5 s): vertical position
+           random walk [m/sqrt(s)] and carried yaw-rate error [deg/s]. 0 = off; traj_cov_scale scales them too.
+           The yaw-rate term fits to 0 here: the drift's yaw density already covers the yaw error. -->
+      <param name="traj_cov_vertical_density"   value="0.034" type="double"/>
+      <param name="traj_cov_yaw_rate_sigma_deg" value="0.0" type="double"/>
       <!-- x_rio's body frame IS the IMU frame, so this is identity -->
       <rosparam param="vehicle_imu_pos">[0.0, 0.0, 0.0]</rosparam>
       <rosparam param="vehicle_imu_rpy">[0.0, 0.0, 0.0]</rosparam>
@@ -393,13 +425,17 @@
   </group>
 
   <!-- ==================================================================
-       OFFLINE PIPELINE  —  pre-accumulated bag straight into the back end
+       OFFLINE PIPELINE  —  frozen front end
+       /rio/odom must be replayed alongside the clouds (the pose graph builds
+       x_rio edges and the vertex trigger from it, scan matching uses it as a
+       prior), /rio/odom_drift for the x_rio edge covariance, /tf(_static)
+       because the static publishers live in the online-only group.
   ================================================================== -->
   <group unless="$(arg use_online_accumulation)">
     <node pkg="rosbag" type="play" name="player_radar"
           args="-s $(arg bag_skip) -d $(arg pub_delay) --clock --rate $(arg bag_rate)
                 $(arg data_path)$(arg radar_bag)
-                --topics /radar_converted /imu_filtered /rio/imu_xrio"
+                --topics /radar_converted /imu_filtered /rio/imu_xrio /rio/odom /rio/odom_drift /tf /tf_static"
           output="screen"/>
   </group>
 
@@ -483,7 +519,6 @@
     <param name="keyframe_delta_trans"          value="$(arg keyframe_delta_trans)"/>
     <param name="keyframe_delta_angle"          value="$(arg keyframe_delta_angle)"/>
     <param name="keyframe_min_size"             value="100"/>
-    <param name="enable_robot_odometry_init_guess" value="false"/>
     <param name="enable_transform_thresholding" value="false"/>
     <param name="enable_imu_thresholding"       value="false"/>
     <param name="max_acceptable_trans"          value="0.3"/>
@@ -514,12 +549,12 @@
     <param name="enable_imu_fusion"             value="false"/>
     <param name="imu_fusion_ratio"              value="0.1"/>
     <param name="use_traj_cov"                  value="$(arg use_traj_cov)"/>
-    <param name="clamp_traj_cov"                value="$(arg clamp_traj_cov)"/>
-    <param name="traj_cov_clamp_factor"         value="$(arg traj_cov_clamp_factor)"/>
     <param name="reg_physical_surface_cov"      value="$(arg physical_surface_cov)"/>
     <param name="reg_surface_cov_scale"         value="$(arg surface_cov_scale)"/>
     <param name="sm_fitness_cov_scale"          value="$(arg sm_fitness_cov_scale)"/>
+    <param name="sm_registration_log"           value="$(arg sm_registration_log)"/>
     <param name="enable_localizability_info"  value="$(arg enable_localizability_info)"/>
+    <param name="localizability_mode"         value="$(arg localizability_mode)"/>
     <param name="localizability_noise_sigma"  value="$(arg localizability_noise_sigma)"/>
     <param name="localizability_reg"          value="$(arg localizability_reg)" type="double"/>
     <param name="localizability_strength"     value="$(arg localizability_strength)" type="double"/>
@@ -533,12 +568,21 @@
         args="load radar_graph_slam/RadarGraphSlamNodelet radarslam_nodelet_manager"
         output="screen">
     <param name="enable_xrio_edge"             value="$(arg enable_xrio_edge)"/>
+    <param name="enable_sm_edge"               value="$(arg enable_sm_edge)"/>
     <param name="xrio_only_vertex_trigger"     value="$(eval arg('vertex_trigger_source') == 'xrio_only')"/>
+    <param name="xrio_vertex_trigger"          value="$(eval arg('vertex_trigger_source') != 'sm_only')"/>
     <param name="xrio_odom_topic"              value="/rio/odom"/>
     <param name="xrio_edge_trans_stddev"       value="$(arg xrio_edge_trans_stddev)"/>
     <param name="xrio_edge_rot_stddev"         value="$(arg xrio_edge_rot_stddev)"/>
     <param name="xrio_edge_robust_kernel"      value="Huber"/>
     <param name="xrio_edge_robust_kernel_size" value="1.0"/>
+    <!-- Translational random walk of the x_rio edge covariance [m/sqrt(s)], horizontal and vertical in the
+         navigation frame: the filter's measurement updates also move its position, which the process-noise
+         increments do not contain. Calibrated once per platform against ground truth on the graph's vertex
+         intervals of two sequences (intervals in motion). 0 = off. -->
+    <param name="xrio_edge_horizontal_density" value="0.0181" type="double"/>
+    <param name="xrio_edge_vertical_density"   value="0.0315" type="double"/>
+    <param name="odometry_edge_fusion"         value="$(arg odometry_edge_fusion)"/>
     <param name="use_gtsam"                    value="$(arg use_gtsam)"/>
     <param name="gtsam_smoother_lag"           value="$(arg gtsam_smoother_lag)"/>
     <param name="gtsam_first_node_stddev_trans" value="$(arg gtsam_first_node_stddev_trans)"/>
@@ -566,7 +610,6 @@
     <param name="distance_thresh"               value="0.4"/>
     <param name="accum_distance_thresh"         value="$(arg accum_distance_thresh)"/>
     <param name="min_loop_interval_dist"        value="2.0"/>
-    <param name="distance_from_last_edge_thresh" value="3"/>
     <param name="loop_candidate_radius_base"    value="$(arg loop_candidate_radius_base)"/>
     <param name="loop_candidate_radius_base_z"  value="$(arg loop_candidate_radius_base_z)"/>
     <param name="loop_last_edge_radius_base"    value="$(arg loop_last_edge_radius_base)"/>
@@ -584,6 +627,7 @@
     <param name="sc_lidar_height"               value="1.2"/>
     <param name="sc_occupancy_weight"           value="1000.0"/>
     <param name="historyKeyframeFitnessScore"   value="$(arg historyKeyframeFitnessScore)"/>
+    <param name="loop_closure_initial_guess"    value="$(arg loop_closure_initial_guess)"/>
     <param name="enable_localizability_gate"    value="$(arg enable_localizability_gate)"/>
     <param name="localizability_min_eigenvalue" value="$(arg localizability_min_eigenvalue)"/>
     <param name="odom_check_trans_thresh"       value="1"/>
@@ -591,6 +635,10 @@
     <param name="pairwise_check_trans_thresh"   value="1.5"/>
     <param name="pairwise_check_rot_thresh"     value="0.2"/>
     <param name="registration_method"           value="$(arg registration_method)"/>
+    <!-- Sensor model of the loop-closure registration: the scan-matching node's values -->
+    <param name="dist_var"                      value="0.86"/>
+    <param name="azimuth_var"                   value="0.7"/>
+    <param name="elevation_var"                 value="1.0"/>
     <param name="reg_num_threads"               value="$(arg reg_num_threads_loop)"/>
     <param name="reg_transformation_epsilon"    value="0.1"/>
     <param name="reg_maximum_iterations"        value="64"/>
@@ -628,20 +676,22 @@
     <param name="max_stddev_x"                  value="0.5"/>
     <param name="min_stddev_q"                  value="0.001"/>
     <param name="max_stddev_q"                  value="0.1"/>
-    <param name="sm_edge_min_stddev_x"          value="$(arg sm_edge_min_stddev_x)"/>
     <param name="sm_edge_max_stddev_x"          value="$(arg sm_edge_max_stddev_x)"/>
-    <param name="sm_edge_min_stddev_q"          value="$(arg sm_edge_min_stddev_q)"/>
     <param name="sm_edge_max_stddev_q"          value="$(arg sm_edge_max_stddev_q)"/>
-    <param name="sm_edge_min_stddev_z"          value="$(arg sm_edge_min_stddev_z)"/>
     <param name="sm_edge_max_stddev_z"          value="$(arg sm_edge_max_stddev_z)"/>
+    <param name="localizability_mode"           value="$(arg localizability_mode)"/>
+    <param name="graph_edge_log"                value="$(arg graph_edge_log)"/>
     <param name="enable_planar_prior"           value="$(arg enable_planar_prior)"/>
     <param name="planar_prior_z_stddev"         value="$(arg planar_prior_z_stddev)"/>
     <!-- Sliding window: optimise only the most recent N vertices, with a fixed
          anchor at the rear boundary to transmit loop corrections inward. -->
-    <param name="use_sliding_window"            value="false"/>
-    <param name="sliding_window_size"           value="100"/>
+    <param name="use_sliding_window"            value="true"/>
+    <param name="sliding_window_size"           value="400"/>
     <param name="sliding_window_include_loop_edges" value="$(arg sliding_window_include_loop_edges)"/>
     <param name="g2o_solver_num_iterations_full" value="256"/>
+    <!-- Smaller budget for the periodic resolve: it runs on an already-converged
+         graph, and a full 256-iteration solve stalls the optimisation timer. -->
+    <param name="g2o_solver_num_iterations_full_periodic" value="30"/>
     <param name="full_solve_interval"           value="$(arg full_solve_interval)"/>
     <param name="full_solve_keyframe_interval"  value="$(arg full_solve_keyframe_interval)"/>
     <param name="graph_update_interval"         value="$(arg graph_update_interval)"/>
@@ -694,7 +744,8 @@
                 /radar_graph_slam/aftmapped_odom
                 /odom
                 /rio/odom
-                /rio/odom_drift"
+                /rio/odom_drift
+                /rio/state"
           output="screen"/>
   </group>
 

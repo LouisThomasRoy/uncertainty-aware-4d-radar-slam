@@ -170,9 +170,19 @@ bool XRioFilter::propagate(const ImuDataStamped& imu)
   // Accumulate the process noise of this interval. No measurement update ever
   // touches it, so it is PSD by construction; it is zeroed at each publish so
   // that it measures the interval, not the age of the filter.
+  // The gyro block uses the increment noise density when one is set (see
+  // setDriftGyroNoisePsd); the filter's own Q above is unchanged.
   if (drift_covariance_.rows() == error_idx_.base_state_length)
-    drift_covariance_ = Phi_16 * drift_covariance_ * Phi_16.transpose() +
-                        G_16 * system_noise_.getQ(imu.dt) * G_16.transpose();
+  {
+    Matrix Q_drift = system_noise_.getQ(imu.dt);
+    if (drift_gyro_psd_.squaredNorm() > 0)
+    {
+      Matrix3 Q_w = Matrix3::Zero();
+      Q_w.diagonal() = drift_gyro_psd_.array().square().matrix() * imu.dt;
+      Q_drift.block(3, 3, 3, 3) = Q_w;
+    }
+    drift_covariance_ = Phi_16 * drift_covariance_ * Phi_16.transpose() + G_16 * Q_drift * G_16.transpose();
+  }
 
   // Clamp diagonal elements to prevent unbounded covariance growth during
   // prolonged IMU-only propagation, which can cause the innovation covariance

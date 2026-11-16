@@ -11,7 +11,6 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native")
 
 find_package(catkin REQUIRED COMPONENTS
-  rosbag
   sensor_msgs
   nav_msgs
   std_msgs
@@ -25,7 +24,6 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(Eigen3 REQUIRED)
-find_package(yaml-cpp REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common filters kdtree)
 find_package(OpenMP)
 
@@ -39,19 +37,6 @@ include_directories(
   ${EIGEN3_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
 )
-
-# ── Offline batch tool ──────────────────────────────────────────────────────
-add_executable(accumulate_radar src/accumulate_radar.cpp)
-target_link_libraries(accumulate_radar
-  ${catkin_LIBRARIES}
-  yaml-cpp
-)
-if(OpenMP_CXX_FOUND)
-  target_link_libraries(accumulate_radar OpenMP::OpenMP_CXX)
-  message(STATUS "OpenMP found – parallel buffer processing enabled")
-else()
-  message(WARNING "OpenMP not found – running single-threaded")
-endif()
 
 # ── Online nodelet library ──────────────────────────────────────────────────
 add_library(radar_accumulator_nodelets
@@ -68,14 +53,10 @@ if(OpenMP_CXX_FOUND)
 endif()
 
 # ── Install ─────────────────────────────────────────────────────────────────
-install(TARGETS accumulate_radar radar_accumulator_nodelets
+install(TARGETS radar_accumulator_nodelets
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-)
-
-install(DIRECTORY config/
-  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config
 )
 
 install(FILES nodelet_plugins.xml

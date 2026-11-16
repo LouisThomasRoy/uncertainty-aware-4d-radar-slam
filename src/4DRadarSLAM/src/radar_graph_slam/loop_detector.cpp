@@ -77,6 +77,16 @@ LoopDetector::LoopDetector(ros::NodeHandle& pnh) {
     max_baro_difference = pnh.param<double>("max_baro_difference", 3.0);
     max_yaw_difference = pnh.param<double>("max_yaw_difference", 45.0);
 
+    // Start(s) of the loop registration: identity, the relative pose of the two
+    // keyframes in the current graph, or both (the lower fitness score is kept).
+    const std::string guess = pnh.param<std::string>("loop_closure_initial_guess", "identity_and_graph");
+    guess_identity_ = guess == "identity" || guess == "identity_and_graph";
+    guess_graph_    = guess == "graph"    || guess == "identity_and_graph";
+    if (!guess_identity_ && !guess_graph_) {
+        ROS_ERROR("unknown loop_closure_initial_guess '%s', using identity_and_graph", guess.c_str());
+        guess_identity_ = guess_graph_ = true;
+    }
+
     double sc_dist_thresh = pnh.param<double>("sc_dist_thresh", 0.3);
     double sc_azimuth_range = pnh.param<double>("sc_azimuth_range", 56.5);
     int    sc_num_ring = pnh.param<int>("sc_num_ring", 40);
@@ -152,12 +162,15 @@ double LoopDetector::computeMinLocalizabilityEigenvalue(const pcl::PointCloud<Po
 std::vector<Loop::Ptr> LoopDetector::detect(const std::vector<KeyFrame::Ptr>& keyframes, const std::deque<KeyFrame::Ptr>& new_keyframes, radar_graph_slam::GraphSLAM& graph_slam) {
     std::vector<Loop::Ptr> detected_loops;
     for(const auto& new_keyframe : new_keyframes) {
+        const auto t_keyframe = rio::TimingLog::now();
         std::vector<KeyFrame::Ptr> candidates;
         Loop::Ptr loop = nullptr;
         if (enable_pf){
+        const auto t_pf = rio::TimingLog::now();
         start_ms_pf = clock();
         candidates = find_candidates(keyframes, new_keyframe);
         end_ms_pf = clock();
+        timing.record("candidates", t_pf, new_keyframe->stamp.toSec(), static_cast<long>(candidates.size()));
         }
         else{
         for (auto kf:keyframes){
@@ -166,6 +179,8 @@ std::vector<Loop::Ptr> LoopDetector::detect(const std::vector<KeyFrame::Ptr>& ke
         }
         }
         loop = performScanContextLoopClosure(keyframes, candidates, new_keyframe); // 找与new_keyframe匹配的SC
+        // count: 1 if a loop was accepted
+        timing.record("keyframe", t_keyframe, new_keyframe->stamp.toSec(), loop ? 1 : 0);
         // auto loop = matching(candidates, new_keyframe);
         if(loop) {
         detected_loops.push_back(loop);
@@ -210,14 +225,8 @@ std::vector<KeyFrame::Ptr> LoopDetector::find_candidates(const std::vector<KeyFr
             continue;
         }
         // 4. yaw angle difference
-        Eigen::Isometry3d new_est, cand_est;
-        if (pose_lookup_fn_) {
-          new_est  = pose_lookup_fn_(new_keyframe->index);
-          cand_est = pose_lookup_fn_(k->index);
-        } else {
-          new_est  = new_keyframe->node->estimate();
-          cand_est = k->node->estimate();
-        }
+        const Eigen::Isometry3d new_est = keyframe_estimate(new_keyframe);
+        const Eigen::Isometry3d cand_est = keyframe_estimate(k);
         Eigen::Matrix4d T = cand_est.matrix().inverse() * new_est.matrix();
         Eigen::Vector3d ypr_diff = R2ypr_(T.block<3,3>(0,0));
         if (abs(ypr_diff(0) * 180/M_PI) > max_yaw_difference)
@@ -267,7 +276,9 @@ Loop::Ptr LoopDetector::performScanContextLoopClosure(const std::vector<KeyFrame
     std::cout << "\033[0m" << endl;
 
     // Detect keys, first: nn index, second: yaw diff
+    const auto t_sc = rio::TimingLog::now();
     auto detectResult = scManager->detectLoopClosureID(candidate_keyframes, new_keyframe);
+    timing.record("sc_search", t_sc, new_keyframe->stamp.toSec(), static_cast<long>(candidate_keyframes.size()));
     int loopKeyCur = new_keyframe->index;
     int loopKeyPre = detectResult.first;
     float yawDiffRad = detectResult.second; // not use for v1 (because pcl icp withi initial somthing wrong...)
@@ -316,18 +327,52 @@ Loop::Ptr LoopDetector::performScanContextLoopClosure(const std::vector<KeyFrame
     registration->setInputSource(cureKeyframeCloud);
     registration->setInputTarget(prevKeyframeCloud);
     pcl::PointCloud<PointT>::Ptr unused_result(new pcl::PointCloud<PointT>());
-    registration->align(*unused_result);
-    // TODO icp align with initial 
+    // Registration from each configured start; the converged result with the
+    // lower fitness score is kept. Identity fails when the two keyframes are
+    // metres apart (it converges near identity), the graph start when the graph
+    // has drifted by more than that offset (before the first loop of a revisit).
+    bool converged = false;
+    double fitness = std::numeric_limits<double>::max();
+    Eigen::Matrix4f correctionLidarFrame = Eigen::Matrix4f::Identity();
+    auto keep_if_better = [&](double* f_out) {
+        if (!registration->hasConverged()) return false;
+        const double f = registration->getFitnessScore();
+        *f_out = f;
+        if (converged && f >= fitness) return false;
+        converged = true;
+        fitness = f;
+        correctionLidarFrame = registration->getFinalTransformation();
+        return true;
+    };
+    double fitness_identity = -1.0, fitness_graph = -1.0;
+    const auto t_reg = rio::TimingLog::now();
+    if (guess_identity_) {
+        registration->align(*unused_result);
+        keep_if_better(&fitness_identity);
+    }
+    if (guess_graph_) {
+        // Pose of the current keyframe in the matched one, from the graph. The
+        // Scan Context yaw is not used: it is quantised to one sector and wraps
+        // over the partial azimuth span.
+        Eigen::Isometry3d cur_est = keyframe_estimate(new_keyframe);
+        Eigen::Isometry3d pre_est = keyframe_estimate(keyframes[loopKeyPre]);
+        cur_est.linear() = Eigen::Quaterniond(cur_est.linear()).normalized().toRotationMatrix();
+        pre_est.linear() = Eigen::Quaterniond(pre_est.linear()).normalized().toRotationMatrix();
+        const Eigen::Matrix4f guess = (pre_est.inverse() * cur_est).matrix().cast<float>();
+        registration->align(*unused_result, guess);
+        const bool kept = keep_if_better(&fitness_graph);
+        std::cout << "[LoopGuess] " << loopKeyCur << " -> " << loopKeyPre << ": fitness identity " << fitness_identity
+                  << ", graph " << fitness_graph << " (guess offset " << guess.block<3,1>(0,3).norm() << " m); kept "
+                  << (kept ? "graph" : (converged ? "identity" : "none")) << std::endl;
+    }
     end_ms_sc = clock();
+    // count: alignments of this match (one per configured start)
+    timing.record("registration", t_reg, new_keyframe->stamp.toSec(), int(guess_identity_) + int(guess_graph_));
 
-    if (registration->hasConverged() == false || registration->getFitnessScore() > historyKeyframeFitnessScore) {
-        bool converged = registration->hasConverged();
-        std::cout << "\033[31m" << "ICP fitness test failed. ICP convergence: " << converged << " (" << registration->getFitnessScore() << " > " << historyKeyframeFitnessScore << "). Reject this SC loop." << "\033[0m" << std::endl;
+    if (!converged || fitness > historyKeyframeFitnessScore) {
+        std::cout << "\033[31m" << "ICP fitness test failed. ICP convergence: " << converged << " (" << (converged ? fitness : registration->getFitnessScore()) << " > " << historyKeyframeFitnessScore << "). Reject this SC loop." << "\033[0m" << std::endl;
         return nullptr;
     }
-    // Get pose transformation
-    Eigen::Matrix4f correctionLidarFrame;
-    correctionLidarFrame = registration->getFinalTransformation();
 
     Eigen::Isometry3d poseFrom(Eigen::Isometry3d::Identity());
     Eigen::Isometry3d poseTo(Eigen::Isometry3d::Identity());
@@ -403,7 +448,7 @@ Loop::Ptr LoopDetector::performScanContextLoopClosure(const std::vector<KeyFrame
         }
     }
     
-    std::cout << "\033[32m" << " Add this ScanContext loop. ICP fitness test passed ( Fitness Score " << registration->getFitnessScore() << " < " << historyKeyframeFitnessScore << "). " << "\033[0m" << std::endl;
+    std::cout << "\033[32m" << " Add this ScanContext loop. ICP fitness test passed ( Fitness Score " << fitness << " < " << historyKeyframeFitnessScore << "). " << "\033[0m" << std::endl;
 
     // Publish context as image
     Eigen::MatrixXd& cur_sc = scManager->polarcontexts_.at(loopKeyCur);
@@ -478,6 +523,10 @@ cv::Mat LoopDetector::getColorImage(cv::Mat &desc)
     return out;
 }
 
+
+Eigen::Isometry3d LoopDetector::keyframe_estimate(const KeyFrame::Ptr& keyframe) const {
+    return pose_lookup_fn_ ? pose_lookup_fn_(keyframe->index) : keyframe->node->estimate();
+}
 
 double LoopDetector::get_distance_thresh() const {
     return distance_thresh;

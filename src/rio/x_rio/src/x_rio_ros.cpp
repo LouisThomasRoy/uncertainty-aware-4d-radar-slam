@@ -211,6 +211,23 @@ XRioRos::XRioRos(ros::NodeHandle& nh) : nh_{nh}, initialized_{false}, yaw_aiding
   nh.param("drift_cov_carry_bias", drift_cov_carry_bias, drift_cov_carry_bias);
   x_rio_filter_.setDriftCovCarryBias(drift_cov_carry_bias);
 
+  // Gyro noise density [deg/sqrt(s)] per body axis (x, y, z) for the published
+  // /odom_drift covariance only; unset keeps noise_psd_w_deg. See
+  // XRioFilter::setDriftGyroNoisePsd.
+  std::vector<double> drift_psd_w_deg;
+  nh.param("drift_noise_psd_w_deg", drift_psd_w_deg, drift_psd_w_deg);
+  if (drift_psd_w_deg.size() == 3)
+  {
+    x_rio_filter_.setDriftGyroNoisePsd(Vector3(angles::from_degrees(drift_psd_w_deg[0]),
+                                               angles::from_degrees(drift_psd_w_deg[1]),
+                                               angles::from_degrees(drift_psd_w_deg[2])));
+    ROS_INFO_STREAM(kStreamingPrefix << "Increment covariance gyro noise density [deg/sqrt(s)]: "
+                                     << drift_psd_w_deg[0] << " " << drift_psd_w_deg[1] << " "
+                                     << drift_psd_w_deg[2]);
+  }
+  else if (!drift_psd_w_deg.empty())
+    ROS_WARN_STREAM(kStreamingPrefix << "drift_noise_psd_w_deg needs 3 values; ignored.");
+
   // Filter-consistency logging, off by default (one line per radar update).
   bool log_nis = false;
   nh.param("log_nis", log_nis, log_nis);
@@ -447,7 +464,10 @@ void XRioRos::iterate()
 
     if (!queue_imu_.empty())
     {
+      const auto t0 = TimingLog::now();
+      const double stamp = queue_imu_.front().time_stamp.toSec();
       iterateImu();
+      timing_.record("imu", t0, stamp);
       progressed = true;
     }
 
@@ -459,7 +479,14 @@ void XRioRos::iterate()
 
     if (!queue_radar_.empty())
     {
+      const auto t0 = TimingLog::now();
+      const double stamp = queue_radar_.front().second.header.stamp.toSec();
+      const long radar_id = queue_radar_.front().first;
+      const size_t queued = queue_radar_.size();
       iterateRadarScan();
+      // a scan ahead of the filter stays queued and is retried; time only the call that consumes it
+      if (queue_radar_.size() < queued)
+        timing_.record("radar", t0, stamp, radar_id);
       progressed = true;
     }
 

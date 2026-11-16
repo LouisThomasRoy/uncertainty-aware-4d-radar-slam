@@ -7,6 +7,7 @@
 #include <memory>
 #include <iomanip>
 #include <iostream>
+#include <fstream>
 #include <cmath>
 #include <unordered_map>
 #include <malloc.h>  // mallopt / malloc_trim
@@ -50,6 +51,8 @@
 
 #include <radar_graph_slam/ros_utils.hpp>
 #include <radar_graph_slam/registrations.hpp>
+#include <radar_graph_slam/edge_covariance.hpp>
+#include <radar_graph_slam/sync_drop_counter.hpp>
 #include <radar_graph_slam/ScanMatchingStatus.h>
 #include <radar_graph_slam/keyframe.hpp>
 #include <radar_graph_slam/keyframe_updater.hpp>
@@ -58,28 +61,9 @@
 #include <fast_gicp/gicp/fast_apdgicp.hpp>
 
 #include "utility_radar.h"
+#include "rio_utils/timing_log.h"
 
 using namespace std;
-
-// ---------------------------------------------------------------------------
-// SE(3) Adjoint for the accumulated scan-matching covariance recursion.
-// Lie layout: [phi (rotation, 0:2), rho (translation, 3:5)]
-//   Ad(R, t) = | R      0 |
-//              | t×R    R |
-// ---------------------------------------------------------------------------
-static Eigen::Matrix<double,6,6> se3Adjoint_sm(const Eigen::Matrix4d& T) {
-  const Eigen::Matrix3d C = T.block<3,3>(0,0);
-  const Eigen::Vector3d t = T.block<3,1>(0,3);
-  Eigen::Matrix3d t_cross;
-  t_cross <<    0, -t(2),  t(1),
-              t(2),     0, -t(0),
-             -t(1),  t(0),     0;
-  Eigen::Matrix<double,6,6> Ad = Eigen::Matrix<double,6,6>::Zero();
-  Ad.block<3,3>(0,0) = C;
-  Ad.block<3,3>(3,0) = t_cross * C;
-  Ad.block<3,3>(3,3) = C;
-  return Ad;
-}
 
 namespace radar_graph_slam {
 
@@ -113,9 +97,15 @@ public:
       msf_pose_after_update_sub = nh.subscribe<geometry_msgs::PoseWithCovarianceStamped>("/msf_core/pose_after_update", 1, boost::bind(&ScanMatchingOdometryNodelet::msf_pose_callback, this, _1, true));
     }
     //******** Subscribers **********
-    ego_vel_sub.reset(new message_filters::Subscriber<geometry_msgs::TwistWithCovarianceStamped>(mt_nh, "/eagle_data/twist", 256));
-    points_sub.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(mt_nh, "/filtered_points", 32));
-    sync.reset(new message_filters::Synchronizer<ApproxSyncPolicy>(ApproxSyncPolicy(32), *ego_vel_sub, *points_sub));
+    // No input is dropped while registration runs behind the clouds:
+    // unbounded subscriber queues, kInputSyncQueue in the synchronizer, and
+    // any message dropped anyway is reported as an error (SyncDropCounter;
+    // registered before the synchronizer so that it sees each message first).
+    ego_vel_sub.reset(new message_filters::Subscriber<geometry_msgs::TwistWithCovarianceStamped>(mt_nh, "/eagle_data/twist", 0));
+    points_sub.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(mt_nh, "/filtered_points", 0));
+    ego_vel_sub->registerCallback(boost::bind(&ScanMatchingOdometryNodelet::ego_vel_arrived, this, _1));
+    points_sub->registerCallback(boost::bind(&ScanMatchingOdometryNodelet::points_arrived, this, _1));
+    sync.reset(new message_filters::Synchronizer<ApproxSyncPolicy>(ApproxSyncPolicy(kInputSyncQueue), *ego_vel_sub, *points_sub));
     sync->registerCallback(boost::bind(&ScanMatchingOdometryNodelet::pointcloud_callback, this, _1, _2));
     imu_sub = nh.subscribe("/imu", 1024, &ScanMatchingOdometryNodelet::imu_callback, this);
     command_sub = nh.subscribe("/command", 10, &ScanMatchingOdometryNodelet::command_callback, this);
@@ -198,8 +188,8 @@ private:
     sm_fitness_cov_scale_ = pnh.param<double>("sm_fitness_cov_scale", 1.0);
     std::cout << "sm_fitness_cov_scale = " << sm_fitness_cov_scale_ << std::endl;
 
-    // Anisotropic SM covariance from localizability Hessian (Idea 2a).
-    // When enabled, replaces the fitness-score path for graph edge covariance.
+    // Localizability Hessian of each registration. enable_localizability_info also
+    // stores the window-averaged Hessian on each keyframe (loop-closure gate).
     enable_localizability_info_ = pnh.param<bool>("enable_localizability_info", false);
     localizability_noise_sigma_  = pnh.param<double>("localizability_noise_sigma", 0.1);
     localizability_reg_          = pnh.param<double>("localizability_reg", 1e-3);
@@ -208,6 +198,39 @@ private:
               << " strength=" << localizability_strength_ << std::endl;
     localizability_k_neighbors_  = pnh.param<int>("localizability_k_neighbors", 20);
     std::cout << "enable_localizability_info = " << (enable_localizability_info_ ? "true" : "false") << std::endl;
+    // Registration covariance: iso | diag | full | full_M (edge_covariance.hpp).
+    // The default keeps the earlier behaviour: diag when the Hessian is enabled.
+    {
+      const std::string mode = pnh.param<std::string>("localizability_mode",
+                                                      enable_localizability_info_ ? "diag" : "iso");
+      if (!edge_cov::parse_localizability_mode(mode, &localizability_mode_)) {
+        NODELET_ERROR_STREAM("unknown localizability_mode '" << mode << "', using diag");
+        localizability_mode_ = edge_cov::LocalizabilityMode::Diag;
+      }
+      std::cout << "localizability_mode = " << mode << std::endl;
+    }
+
+    // Optional per-registration log (CSV, one row per scan-to-target registration).
+    // Empty path = off. Columns: stamp, target (keyframe) stamp, source cloud size,
+    // M (points with a valid normal in Lambda_scan), fitness, converged flag, flag for
+    // registrations replaced by the x_rio cross-check, Lambda_scan (6x6 row-major, ROS
+    // layout [trans; rot], unnormalised, in the target frame), the raw registration
+    // R_j = T_{K j} (top 3x4 rows, row-major), and the eigenvalues of Lambda_scan / M
+    // (ascending; 0 when M < 6).
+    const std::string reg_log_path = pnh.param<std::string>("sm_registration_log", "");
+    if (!reg_log_path.empty()) {
+      reg_log_.open(reg_log_path, std::ios::out | std::ios::trunc);
+      if (!reg_log_) {
+        NODELET_ERROR_STREAM("cannot open sm_registration_log " << reg_log_path);
+      } else {
+        reg_log_ << "stamp,target_stamp,n_src,M,fitness,converged,xrio_replaced";
+        for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) reg_log_ << ",H" << r << c;
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) reg_log_ << ",R" << r << c;
+        for (int k = 0; k < 6; ++k) reg_log_ << ",lam" << k;
+        reg_log_ << "\n" << std::setprecision(17);
+        std::cout << "sm_registration_log = " << reg_log_path << std::endl;
+      }
+    }
 
     // Cache for self-trigger keyframe publishing
     publish_self_triggers_ = !pnh.param<bool>("use_external_trigger", true);
@@ -378,10 +401,11 @@ private:
   void xrio_odom_callback(const nav_msgs::Odometry::ConstPtr& odom_msg) {
     std::lock_guard<std::mutex> lock(xrio_odom_queue_mutex_);
     xrio_odom_queue_.push_back(odom_msg);
-    // Bound queue to 200 messages (~10–20 s at 10–20 Hz)
-    while (xrio_odom_queue_.size() > 200) {
-      xrio_odom_queue_.pop_front();
-    }
+    // At least 200 messages (~10–20 s at 10–20 Hz), and every message from one
+    // second before the last registered cloud on: when registration runs behind
+    // the clouds, the next cloud still finds its x_rio pose.
+    edge_cov::evict_older_than(xrio_odom_queue_, 200, xrio_keep_from_,
+                               [](const nav_msgs::Odometry::ConstPtr& m) { return m->header.stamp.toSec(); });
   }
 
   // Returns the queue entry whose timestamp is closest to frame_stamp,
@@ -396,6 +420,8 @@ private:
       double dt_cur  = std::abs(((*it)->header.stamp    - frame_stamp).toSec());
       if (dt_cur < dt_best) closest = it;
     }
+    // Clouds are registered in stamp order: later lookups are newer than this one.
+    xrio_keep_from_ = frame_stamp.toSec() - 1.0;
     if (std::abs(((*closest)->header.stamp - frame_stamp).toSec()) > 0.3)
       return {false, {}};
     return {true, **closest};
@@ -534,9 +560,22 @@ private:
    * @brief callback for point clouds
    * @param cloud_msg  point cloud msg
    */
+  void ego_vel_arrived(const geometry_msgs::TwistWithCovarianceStampedConstPtr& msg) { ego_vel_drops_.arrived(msg->header.stamp); }
+  void points_arrived(const sensor_msgs::PointCloud2ConstPtr& msg) { points_drops_.arrived(msg->header.stamp); }
+
   void pointcloud_callback(const geometry_msgs::TwistWithCovarianceStampedConstPtr& twistMsg, const sensor_msgs::PointCloud2ConstPtr& cloud_msg) {
     if(!ros::ok()) {
       return;
+    }
+    rio::TimingLog::Scope timed(timing_, "cloud", cloud_msg->header.stamp.toSec(),
+                                static_cast<long>(cloud_msg->width * cloud_msg->height));
+    {
+      const size_t n_vel = ego_vel_drops_.used(twistMsg->header.stamp);
+      const size_t n_pts = points_drops_.used(cloud_msg->header.stamp);
+      if (n_vel || n_pts)
+        ROS_ERROR("[scan matching] inputs dropped before the cloud at %.6f: %zu clouds, %zu ego velocities "
+                  "(%zu / %zu in total)", cloud_msg->header.stamp.toSec(), n_pts, n_vel,
+                  points_drops_.total(), ego_vel_drops_.total());
     }
     timeLaserOdometry = cloud_msg->header.stamp.toSec();
     double this_cloud_time = cloud_msg->header.stamp.toSec();
@@ -674,15 +713,18 @@ private:
     registration_s2s->align(*aligned, guess.cast<float>());
     last_fitness_score_ = registration_s2s->getFitnessScore();
     chrono::steady_clock::time_point t2 = chrono::steady_clock::now();
+    timing_.record("align", t1, stamp.toSec(), static_cast<long>(cloud->size()));
 
     // --- Per-scan localizability Hessian (Idea 2a) ---
     // Compute Λ_scan = Σ L_iᵀ L_i from this scan's aligned cloud.
     // Must precede the fitness accumulation so the per-scan localizability
-    // can weight this scan's step covariance Sigma_step before it enters
-    // the Adjoint recursion.
+    // can weight this scan's registration covariance Sigma_step before it
+    // enters the registration-chain covariance.
     Eigen::Matrix<double,6,6> Lambda_scan = Eigen::Matrix<double,6,6>::Zero();
     int lambda_pts_this_scan = 0;
-    if (enable_localizability_info_ && aligned && !aligned->empty()) {
+    const bool need_lambda = enable_localizability_info_ || reg_log_.is_open() ||
+                             localizability_mode_ != edge_cov::LocalizabilityMode::Iso;
+    if (need_lambda && aligned && !aligned->empty()) {
       // Downsample aligned to a coarse voxel grid for fast normal estimation.
       pcl::VoxelGrid<PointT> grid;
       grid.setLeafSize(1.0f, 1.0f, 1.0f);
@@ -703,10 +745,7 @@ private:
             continue;
           const Eigen::Vector3d n_vec(n.normal_x, n.normal_y, n.normal_z);
           const Eigen::Vector3d p(ds->at(i).x, ds->at(i).y, ds->at(i).z);
-          const Eigen::Vector3d lever = p.cross(n_vec);
-          Eigen::Matrix<double,1,6> L_i;
-          L_i << n_vec.transpose(), lever.transpose();
-          Lambda_scan += L_i.transpose() * L_i;
+          edge_cov::add_localizability_point(Lambda_scan, p, n_vec);
           ++lambda_pts_this_scan;
         }
         // Accumulate for the localizability gate (across all inter-keyframe scans)
@@ -714,84 +753,53 @@ private:
         lambda_valid_count_ += lambda_pts_this_scan;
       }
     }
-    // Advance accumulated SM covariance using this step's fitness-score covariance.
-    // The step covariance is built in Lie layout [phi(0:2), rho(3:5)] (attitude first).
-    // When localizability is available, each step's Sigma_step is weighted per-DOF
-    // by the scan's local geometry before entering the Adjoint recursion.
-    // The recursion Sigma_acc = Sigma_step + Ad(T_step)*Sigma_acc*Ad(T_step)^T mirrors
-    // the Adjoint recursion in the radar accumulator's OdomBuffer::accumulateCov.
+    // This registration's covariance, Lie layout [phi(0:2), rho(3:5)] (attitude
+    // first), per localizability_mode (edge_covariance.hpp), then added to the
+    // registration-chain covariance. Lambda_scan stays in ROS layout [t; r]; the
+    // helper permutes it. localizability_noise_sigma has no effect (diag divides
+    // any common factor back out).
+    Eigen::Matrix<double,6,1> lambda_scan = Eigen::Matrix<double,6,1>::Zero();
     {
       const Eigen::Matrix4d odom_current = keyframe_pose_s2s * registration_s2s->getFinalTransformation().cast<double>();
-      const double f         = std::max(last_fitness_score_, 1e-4) * sm_fitness_cov_scale_;
-      const double sig2_rot  = f / 100.0;  // rotational variance: d_ref=10m scaling
-      // Step covariance in Lie layout: rotation block first, then translation
-      Eigen::Matrix<double,6,6> Sigma_step = Eigen::Matrix<double,6,6>::Zero();
-      for (int ii = 0; ii < 3; ++ii) Sigma_step(ii, ii) = sig2_rot;  // rotation
-      for (int ii = 3; ii < 6; ++ii) Sigma_step(ii, ii) = f;         // translation
-      // Per-scan localizability weighting.
-      // Lambda_scan is in ROS layout [trans(0:2), rot(3:5)]; Sigma_step is in
-      // Lie layout [phi(0:2)=rot, rho(3:5)=trans].  Permute: rotation scale
-      // from ROS rot(3:5) → Lie phi(0:2), translation from ROS trans(0:2) → Lie rho(3:5).
-      if (lambda_pts_this_scan >= 6) {
-        // NOTE: localizability_noise_sigma_ deliberately does NOT appear here.
-        // It used to enter as a common numerator sigma2 on every sf(i), and the
-        // mean-normalisation below divides it straight back out, so it had no
-        // effect on the result whatsoever. The two parameters that do control
-        // the strength of the weighting are exposed instead:
-        //   localizability_reg      the regulariser added to each normalised
-        //                           eigenvalue. Large values push every sf(i)
-        //                           towards equality and so towards no
-        //                           redistribution at all; small values let
-        //                           weakly observed directions be inflated
-        //                           without bound.
-        //   localizability_strength the exponent applied to the normalised
-        //                           scale factor. 0 disables the weighting,
-        //                           1 is the redistribution as derived, and
-        //                           values above 1 sharpen it.
-        const double reg = localizability_reg_;
-        const double inv_pts = 1.0 / static_cast<double>(lambda_pts_this_scan);
-        Eigen::Matrix<double,6,1> sf;  // raw scale factors in Lie layout
-        sf(0) = 1.0 / (Lambda_scan(3,3) * inv_pts + reg);   // rot X ← ROS(3,3)
-        sf(1) = 1.0 / (Lambda_scan(4,4) * inv_pts + reg);   // rot Y ← ROS(4,4)
-        sf(2) = 1.0 / (Lambda_scan(5,5) * inv_pts + reg);   // rot Z ← ROS(5,5)
-        sf(3) = 1.0 / (Lambda_scan(0,0) * inv_pts + reg);   // trans X ← ROS(0,0)
-        sf(4) = 1.0 / (Lambda_scan(1,1) * inv_pts + reg);   // trans Y ← ROS(1,1)
-        sf(5) = 1.0 / (Lambda_scan(2,2) * inv_pts + reg);   // trans Z ← ROS(2,2)
-        // Mean-normalize within Lie groups so the scaling is purely redistributive
-        const double mean_phi = (sf(0) + sf(1) + sf(2)) / 3.0;  // rot in Lie
-        const double mean_rho = (sf(3) + sf(4) + sf(5)) / 3.0;  // trans in Lie
-        const double a = localizability_strength_;
-        for (int i = 0; i < 3; ++i) Sigma_step(i,i) *= std::pow(sf(i) / mean_phi, a);
-        for (int i = 3; i < 6; ++i) Sigma_step(i,i) *= std::pow(sf(i) / mean_rho, a);
-        // Report the normalised eigenvalues against the regulariser, and the
-        // spread of the applied factors. reg only bites when it is comparable
-        // to lambda/pts, so without these numbers a sweep over it cannot be
-        // interpreted. Also reports how anisotropic the weighting actually got.
-        {
-          double lmin = 1e300, lmax = -1e300, fmin = 1e300, fmax = -1e300;
-          for (int i = 0; i < 6; ++i) {
-            const double lam = Lambda_scan(i,i) * inv_pts;
-            lmin = std::min(lmin, lam); lmax = std::max(lmax, lam);
-          }
-          for (int i = 0; i < 3; ++i) {
-            const double v = std::pow(sf(i) / mean_phi, a);
-            fmin = std::min(fmin, v); fmax = std::max(fmax, v);
-          }
-          for (int i = 3; i < 6; ++i) {
-            const double v = std::pow(sf(i) / mean_rho, a);
-            fmin = std::min(fmin, v); fmax = std::max(fmax, v);
-          }
-          ROS_INFO_STREAM_THROTTLE(10.0, "[localizability] lambda/pts "
-            << lmin << ".." << lmax << "  reg=" << reg
-            << "  applied factor " << fmin << ".." << fmax);
-        }
-      }
-      const Eigen::Matrix4d T_step = prev_odom_for_sm_accum_.inverse() * odom_current;
-      const Eigen::Matrix<double,6,6> Ad = se3Adjoint_sm(T_step);
-      accum_sm_cov_lie_ = Sigma_step + Ad * accum_sm_cov_lie_ * Ad.transpose();
-      prev_odom_for_sm_accum_ = odom_current;
+      const edge_cov::SmRegistrationCovariance rc = edge_cov::sm_registration_covariance(
+          localizability_mode_, Lambda_scan, lambda_pts_this_scan, last_fitness_score_,
+          sm_fitness_cov_scale_, localizability_reg_, localizability_strength_);
+      const Eigen::Matrix<double,6,6>& Sigma_step = rc.Sigma;
+      lambda_scan = rc.lambda;
+      ++n_registrations_;
+      if (rc.fitness_guarded) ++n_fitness_guarded_;
+      if (!rc.weighted && localizability_mode_ != edge_cov::LocalizabilityMode::Iso) ++n_iso_fallback_;
+      if (rc.singular_guarded) ++n_singular_guarded_;
+      ROS_INFO_STREAM_THROTTLE(10.0, "[localizability] lambda(H/M) " << rc.lambda(0) << ".." << rc.lambda(5)
+        << "  registrations " << n_registrations_ << ", fitness guard bound " << n_fitness_guarded_
+        << ", M<6 fallback " << n_iso_fallback_ << ", singular H/M " << n_singular_guarded_);
+      // Every scan is registered against the current target K (the last SM
+      // keyframe), so Sigma_step is a left perturbation of R_j = T_{K j} in F_K
+      // (Lambda_scan is built from the aligned cloud, which lives in F_K).
+      // Between two graph vertices the odometry is the chain of registrations
+      // at which the target switched plus the current one; SmChainCovariance
+      // returns its covariance as a left perturbation at the last vertex, the
+      // frame of the SM edge error (edge_covariance.hpp). R_j is the
+      // raw registration; the x_rio thresholding below may replace the pose,
+      // which only perturbs the lever arms of later Adjoints.
+      const Eigen::Matrix4d R_j = registration_s2s->getFinalTransformation().cast<double>();
+      accum_sm_cov_lie_ = sm_chain_cov_.add_scan(stamp.toSec(), R_j, Sigma_step);
       last_odom_now_ = odom_current;
     }
+    // normals, Hessian and registration covariance of this scan (count: points in the Hessian)
+    timing_.record("localizability", t2, stamp.toSec(), lambda_pts_this_scan);
+    const Eigen::Matrix4d R_raw = registration_s2s->getFinalTransformation().cast<double>();
+    const auto log_registration = [&](bool converged, bool xrio_replaced) {
+      if (!reg_log_.is_open()) return;
+      reg_log_ << stamp.toSec() << ',' << keyframe_stamp.toSec() << ',' << cloud->size() << ','
+               << lambda_pts_this_scan << ',' << last_fitness_score_ << ','
+               << int(converged) << ',' << int(xrio_replaced);
+      for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) reg_log_ << ',' << Lambda_scan(r, c);
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) reg_log_ << ',' << R_raw(r, c);
+      for (int k = 0; k < 6; ++k) reg_log_ << ',' << lambda_scan(k);
+      reg_log_ << '\n';
+      reg_log_.flush();
+    };
     double time_used = chrono::duration_cast<chrono::duration<double>>(t2 - t1).count();
     s2s_matching_time.push_back(time_used);
     if (s2s_matching_time.size() > 1000)
@@ -803,6 +811,7 @@ private:
     if(!registration_s2s->hasConverged()) {
       NODELET_INFO_STREAM("scan matching_ has not converged!!");
       NODELET_INFO_STREAM("ignore this frame(" << stamp << ")");
+      log_registration(false, false);
       if (enable_scan_to_map) return keyframe_pose_s2m * prev_trans_s2m;
       else return keyframe_pose_s2s * prev_trans_s2s;
     }
@@ -930,6 +939,7 @@ private:
     // prev_trans_s2s_clean ensures sm_delta is computed from the last clean
     // position regardless of what the prior thresholding block may have modified.
     // -----------------------------------------------------------------------
+    bool xrio_replaced = false;
     if (enable_xrio_thresholding_) {
       auto cur_result = get_closest_xrio_odom(stamp);
       if (cur_result.first) {
@@ -959,6 +969,7 @@ private:
             prev_trans_s2s = prev_trans_s2s_clean * xrio_delta;
             odom_s2s_now   = keyframe_pose_s2s * prev_trans_s2s;
             thresholded = true;
+            xrio_replaced = true;
             if (s2m_active) {
               prev_trans_s2m = prev_trans_s2m_clean * xrio_delta;
               odom_s2m_now   = keyframe_pose_s2m * prev_trans_s2m;
@@ -968,6 +979,8 @@ private:
         prev_xrio_odom_ = cur_result.second;
       }
     }
+
+    log_registration(true, xrio_replaced);
 
     if (!thresholded) {
       prev_trans_s2s = trans_s2s;
@@ -1003,14 +1016,9 @@ private:
       keyframe->ego_vel = current_ego_vel_;
 
       // Store accumulated scan-matching relative covariance for this keyframe.
-      // When enable_localizability_info_ is true, each Sigma_step was already
-      // weighted per-scan before the Adjoint accumulation, so the Lie→ROS
+      // Localizability weighting is already in each Sigma_step, so the Lie→ROS
       // reorder is the only step needed here.
       {
-        // Per-step localizability weighting was applied to each Sigma_step
-        // before the Adjoint accumulation, so accum_sm_cov_lie_ already
-        // encodes the full per-DOF differentiation.  The Lie→ROS reorder
-        // is common to both paths.
         Eigen::Matrix<double,6,6> cov_ros;
         {
           cov_ros = Eigen::Matrix<double,6,6>::Zero();
@@ -1031,11 +1039,12 @@ private:
         // post-reset zero covariance and fall back to hardcoded 1e4/1e6 values.
         pending_sm_cov_ros_ = cov_ros;
       }
-      // Reset accumulated covariance and reference pose for the next inter-keyframe window.
+      // This scan becomes the registration target. The covariance reference
+      // stays at the last graph vertex (vertexAcceptedCallback), not here.
+      sm_chain_cov_.switch_target_to_last_scan();
       accum_sm_cov_lie_.setZero();
       accum_lambda_.setZero();
       lambda_valid_count_ = 0;
-      prev_odom_for_sm_accum_ = odom_s2s_now;
 
       keyframes.push_back(keyframe);
 
@@ -1113,8 +1122,8 @@ private:
     odom.pose.pose.orientation = odom_trans.transform.rotation;
     odom.twist = twist_in;
 
-    // Fill pose covariance from the accumulated scan-matching covariance (built via
-    // Adjoint recursion since the last accepted vertex).  Convert from internal Lie
+    // Fill pose covariance from the registration-chain covariance (relative to the
+    // last accepted vertex, left perturbation there).  Convert from internal Lie
     // layout [phi(0:2), rho(3:5)] to ROS layout [trans(0:2), rot(3:5)].
     // At keyframe acceptance frames, accum_sm_cov_lie_ has already been reset to zero
     // inside matching(); the pre-reset value is preserved in pending_sm_cov_ros_ so
@@ -1125,7 +1134,7 @@ private:
       Eigen::Matrix<double,6,6> cov_ros;
       if (pending_sm_cov_ros_) {
         // Keyframe frame: publish the pre-reset accumulated covariance
-        // (Adjoint-based or Lambda-based, depending on enable_localizability_info_).
+
         cov_ros = *pending_sm_cov_ros_;
         pending_sm_cov_ros_ = boost::none;  // consume it
       } else {
@@ -1136,11 +1145,6 @@ private:
         cov_ros.block<3,3>(3,0) = accum_sm_cov_lie_.block<3,3>(0,3);  // rot-trans
         cov_ros.block<3,3>(3,3) = accum_sm_cov_lie_.block<3,3>(0,0);  // rot-rot
       }
-      // Diagonal floors
-      for (int i = 0; i < 3; ++i)
-        cov_ros(i, i) = std::max(cov_ros(i, i), 1e-4);
-      for (int i = 3; i < 6; ++i)
-        cov_ros(i, i) = std::max(cov_ros(i, i), 1e-6);
       for (int r = 0; r < 6; ++r)
         for (int c = 0; c < 6; ++c)
           odom.pose.covariance[r * 6 + c] = cov_ros(r, c);
@@ -1193,6 +1197,7 @@ private:
 
   void command_callback(const std_msgs::String& str_msg) {
     if (str_msg.data == "time") {
+      timing_.flush();
       std::sort(s2s_matching_time.begin(), s2s_matching_time.end());
       double median = s2s_matching_time.at(size_t(s2s_matching_time.size() / 2));
       cout << "Scan Matching time cost (median): " << median << endl;
@@ -1228,6 +1233,7 @@ private:
   std::unique_ptr<message_filters::Subscriber<geometry_msgs::TwistWithCovarianceStamped>> ego_vel_sub;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>> points_sub;
   std::unique_ptr<message_filters::Synchronizer<ApproxSyncPolicy>> sync;
+  SyncDropCounter ego_vel_drops_, points_drops_;
 
   // Submap
   ros::Publisher submap_pub;
@@ -1258,10 +1264,13 @@ private:
     pose.linear() = q.normalized().toRotationMatrix();
     keyframe_updater->resetKeypose(pose);
     // Reset accumulated SM covariance so the next inter-keyframe window starts fresh.
+    if (!sm_chain_cov_.vertex_accepted(msg->header.stamp.toSec())) {
+      ROS_WARN_THROTTLE(5.0, "[sm_cov] vertex %.3f not in the registration history; "
+                             "covariance re-referenced at the current target", msg->header.stamp.toSec());
+    }
     accum_sm_cov_lie_.setZero();
     accum_lambda_.setZero();
     lambda_valid_count_ = 0;
-    prev_odom_for_sm_accum_ = last_odom_now_;
   }
 
   ros::Publisher odom_pub;
@@ -1302,6 +1311,10 @@ private:
   double      max_xrio_diff_angle_       = 0.5;
   std::deque<nav_msgs::Odometry::ConstPtr> xrio_odom_queue_;
   std::mutex  xrio_odom_queue_mutex_;
+  // xrio_odom_queue_ keeps every message from this stamp on (plus the last one
+  // before it); +inf before the first cloud: count bound only.  Guarded by
+  // xrio_odom_queue_mutex_.
+  double xrio_keep_from_ = std::numeric_limits<double>::infinity();
   ros::Subscriber xrio_odom_sub_;
   boost::optional<nav_msgs::Odometry> prev_xrio_odom_;
 
@@ -1335,6 +1348,8 @@ private:
   // Time evaluation
   std::vector<double> s2s_matching_time;
   ros::Subscriber command_sub;
+  // Wall-clock time per cloud (whole callback), per registration and per localizability step (all of them, unlike s2s_matching_time)
+  rio::TimingLog timing_{"scan_matching"};
 
   // Fitness-score of the most recent ICP alignment
   double last_fitness_score_ = 0.5;
@@ -1342,14 +1357,12 @@ private:
   // Tunable via ROS param "sm_fitness_cov_scale" (default 1.0, recommend 0.1).
   double sm_fitness_cov_scale_ = 1.0;
 
-  // Accumulated scan-matching covariance (Lie layout [phi, rho], attitude first).
-  // Built up step-by-step between accepted vertices via the Adjoint recursion:
-  //   accum = Sigma_step + Ad(T_step) * accum * Ad(T_step)^T
-  // Reset to zero whenever a vertex is accepted (self-trigger or back-end xrio trigger).
-  // Stored on each keyframe as odom_scan2scan_cov (converted to ROS layout [trans, rot])
-  // and published on /odom so CI fusion benefits from the accumulated uncertainty.
+  // Covariance of the current scan relative to the last accepted graph vertex
+  // (Lie layout [phi, rho], left perturbation at that vertex), from sm_chain_cov_.
+  // Stored on each keyframe as odom_scan2scan_cov (ROS layout [trans, rot]) and
+  // published on /odom for the graph's SM edge.
   Eigen::Matrix<double,6,6> accum_sm_cov_lie_ = Eigen::Matrix<double,6,6>::Zero();
-  Eigen::Matrix4d prev_odom_for_sm_accum_ = Eigen::Matrix4d::Identity();
+  radar_graph_slam::edge_cov::SmChainCovariance sm_chain_cov_;
   Eigen::Matrix4d last_odom_now_ = Eigen::Matrix4d::Identity();  // last computed odom_s2s_now
 
   // When a keyframe is accepted inside matching(), accum_sm_cov_lie_ is reset to zero
@@ -1372,6 +1385,12 @@ private:
   size_t lambda_valid_count_ = 0;
   // k-NN for PCL NormalEstimationOMP used in the localizability path.
   int localizability_k_neighbors_ = 20;
+  edge_cov::LocalizabilityMode localizability_mode_ = edge_cov::LocalizabilityMode::Diag;
+  // Counters reported in the throttled [localizability] line.
+  long n_registrations_ = 0, n_fitness_guarded_ = 0, n_iso_fallback_ = 0, n_singular_guarded_ = 0;
+
+  // Per-registration CSV log (param sm_registration_log; closed = off).
+  std::ofstream reg_log_;
 
   // Latest ego-velocity (set from twistMsg before matching(), read by matching() for keyframe storage)
   geometry_msgs::TwistWithCovariance current_ego_vel_;

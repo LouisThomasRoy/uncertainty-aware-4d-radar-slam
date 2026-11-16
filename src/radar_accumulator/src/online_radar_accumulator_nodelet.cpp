@@ -2,8 +2,8 @@
  * online_radar_accumulator_nodelet.cpp
  *
  * Online sliding-window radar accumulator with Covariance Intersection (CI)
- * odometry fusion.  Ports the offline accumulate_radar.cpp logic into a live
- * ROS nodelet, optionally combining x_rio and scan-matching odometry sources.
+ * odometry fusion, as a ROS nodelet, optionally combining x_rio and
+ * scan-matching odometry sources.
  *
  * Topic flow:
  *   input  /radar0, /radar1, /radar2   raw PointCloud2 (x,y,z,velocity,cross_section)
@@ -13,6 +13,8 @@
  *
  * Parameters (private):
  *   radar_topics          (vector<string>)   default ["/radar0","/radar1","/radar2"]
+ *   radar_ids             (vector<int>)      radar number N of each topic, default: the
+ *                                            last digits of the topic ("/radar2" -> 2)
  *   odom_topic_xrio       (string)           default "/rio/odom"
  *   odom_topic_scanmatch  (string)           default "/odom"
  *   output_topic          (string)           default "/radar/accumulated"
@@ -29,6 +31,8 @@
  *   vehicle_imu_pos       (vector<double>)   IMU position in vehicle frame [x,y,z]
  *   vehicle_imu_rpy       (vector<double>)   IMU RPY in vehicle frame [r,p,y]
  *   radar_N_pos / radar_N_rpy  per-radar extrinsics (N = 0,1,2)
+ *   The radar_N_* parameters and slot N of /rio/state follow the radar number,
+ *   not the position in radar_topics.
  */
 
 #include <ros/ros.h>
@@ -40,6 +44,7 @@
 #include <sensor_msgs/PointField.h>
 
 #include <x_rio/XRioState.h>
+#include <rio_utils/timing_log.h>
 
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
@@ -64,7 +69,7 @@ using Vec3d = Eigen::Vector3d;
 using Mat6d = Eigen::Matrix<double, 6, 6>;
 
 // ============================================================================
-// SE(3) math (mirrored from accumulate_radar.cpp)
+// SE(3) math
 // ============================================================================
 static Mat4d buildTransform(const Vec3d& pos, const Vec3d& rpy) {
   Mat3d Rx = Eigen::AngleAxisd(rpy(0), Vec3d::UnitX()).toRotationMatrix();
@@ -161,8 +166,9 @@ static Mat3d computeRadarMeasCov(const Vec3d& p, double dist_var,
   const double ca = std::cos(azim), sa = std::sin(azim);
   Mat3d R_el; R_el << ce, 0, se, 0, 1, 0, -se, 0, ce;
   Mat3d R_az; R_az << ca, -sa, 0, sa, ca, 0, 0, 0, 1;
+  // Columns of R: elevation direction, azimuth direction, line of sight.
   const Mat3d  R = R_az * R_el;
-  const Vec3d  s(s_r, s_az, s_el);
+  const Vec3d  s(s_el, s_az, s_r);
   const Mat3d  A = R * s.asDiagonal();
   return A * A.transpose();
 }
@@ -206,6 +212,7 @@ struct OdomSample {
   double time;
   Mat4d  pose;
   Mat6d  cov_ros;  // ROS layout [pos(0-2), att(3-5)]
+  Mat3d  cov_vel = Mat3d::Zero();  // velocity covariance, navigation frame (twist.covariance)
 };
 
 class OdomBuffer {
@@ -227,6 +234,10 @@ public:
     for (int i = 0; i < 6; ++i)
       for (int j = 0; j < 6; ++j)
         s.cov_ros(i,j) = c[i*6+j];
+
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        s.cov_vel(i,j) = msg.twist.covariance[i*6+j];
 
     // Floor eigenvalues of the covariance to avoid singularities
     if (min_cov_eigenvalue > 0.0) {
@@ -272,7 +283,7 @@ public:
   }
 
   // Accumulate trajectory SE(3) covariance from t_src to t_ref using the
-  // recursive Adjoint formula (same algorithm as OdomInterpolator::accumulateCovariance)
+  // recursive Adjoint formula
   std::pair<Mat4d, Mat6d> accumulateCov(double t_src, double t_ref) const {
     if (samples_.empty())
       return {Mat4d::Identity(), Mat6d::Zero()};
@@ -509,6 +520,11 @@ public:
     // to establish how sensitive registration is to its magnitude. 1.0 = the
     // propagated value; the physical claim is only ever made at 1.0.
     traj_cov_scale_       = pnh_.param<double>("traj_cov_scale",       1.0);
+    // Two terms the odometry increments miss, calibrated per platform against
+    // ground truth (0 = off): a vertical position random walk [m/sqrt(s)] and
+    // a carried yaw-rate error [deg/s]. traj_cov_scale multiplies them too.
+    traj_cov_vertical_density_ = pnh_.param<double>("traj_cov_vertical_density", 0.0);
+    traj_cov_yaw_rate_sigma_   = pnh_.param<double>("traj_cov_yaw_rate_sigma_deg", 0.0) * M_PI / 180.0;
     std::string output_topic = pnh_.param<std::string>("output_topic", "/radar/accumulated");
     fusion_mode_          = pnh_.param<std::string>("odometry_fusion_mode", "xrio_only");
     std::string odom_xrio       = pnh_.param<std::string>("odom_topic_xrio",      "/rio/odom");
@@ -533,9 +549,45 @@ public:
     Mat4d T_v_imu = buildTransform(imu_pos, imu_rpy);
     Mat4d T_imu_v = T_v_imu.inverse();
 
+    // Radar number N of each topic. It selects the radar_N_* parameters and
+    // slot N of x_rio's /rio/state, so a subset of radar_topics keeps each
+    // radar's own calibration (x_rio keeps one slot per radar). Taken from
+    // radar_ids when given, else from the last digits of the topic
+    // ("/radar2" -> 2), else from the position in radar_topics.
+    std::vector<int> radar_ids;
+    pnh_.param("radar_ids", radar_ids, std::vector<int>{});
+    if (!radar_ids.empty() && radar_ids.size() != radar_topics_.size()) {
+      NODELET_FATAL("[OnlineAccumulator] radar_ids has %zu entries, radar_topics %zu",
+                    radar_ids.size(), radar_topics_.size());
+      ros::shutdown();
+      return;
+    }
+
     for (size_t i = 0; i < radar_topics_.size(); ++i) {
       const std::string& topic = radar_topics_[i];
-      std::string key = "radar_" + std::to_string(i);
+      int id = static_cast<int>(i);
+      if (!radar_ids.empty()) {
+        id = radar_ids[i];
+      } else {
+        const size_t last = topic.find_last_of("0123456789");
+        if (last != std::string::npos) {
+          const size_t first = topic.find_last_not_of("0123456789", last) + 1;
+          id = std::stoi(topic.substr(first, last - first + 1));
+        } else {
+          NODELET_WARN("[OnlineAccumulator]  %s has no radar number, using its position %d",
+                       topic.c_str(), id);
+        }
+      }
+      for (const auto& kv : radar_id_) {
+        if (kv.second == id) {
+          NODELET_FATAL("[OnlineAccumulator] %s and %s are both radar %d",
+                        kv.first.c_str(), topic.c_str(), id);
+          ros::shutdown();
+          return;
+        }
+      }
+      radar_id_[topic] = id;
+      std::string key = "radar_" + std::to_string(id);
 
       std::vector<double> rpos_v, rrpy_v;
       pnh_.param(key + "_pos", rpos_v, std::vector<double>{0.0, 0.0, 0.0});
@@ -564,7 +616,9 @@ public:
           topic, 64,
           boost::bind(&OnlineRadarAccumulatorNodelet::radarCb, this, _1, topic)));
 
-      NODELET_INFO("[OnlineAccumulator]  radar topic %s loaded", topic.c_str());
+      NODELET_INFO("[OnlineAccumulator]  radar topic %s loaded as %s: pos=[%.5f %.5f %.5f] rpy=[%.6f %.6f %.6f]",
+                   topic.c_str(), key.c_str(), rpos(0), rpos(1), rpos(2),
+                   rrpy(0), rrpy(1), rrpy(2));
     }
 
     // Odometry subscribers
@@ -606,8 +660,14 @@ private:
   // Dynamic extrinsics from x_rio /rio/state
   void xrioStateCb(const x_rio::XRioStateConstPtr& msg) {
     std::lock_guard<std::mutex> lock(extrinsics_mutex_);
-    for (size_t i = 0; i < msg->l_b_r.size() && i < radar_topics_.size(); ++i) {
-      const std::string& topic = radar_topics_[i];
+    for (const auto& kv : radar_id_) {
+      const std::string& topic = kv.first;
+      const size_t i = static_cast<size_t>(kv.second);
+      if (kv.second < 0 || i >= msg->l_b_r.size() || i >= msg->eul_b_r_deg.size()) {
+        NODELET_WARN_ONCE("[OnlineAccumulator] /rio/state has no slot for %s (radar %d): "
+                          "static extrinsic kept", topic.c_str(), kv.second);
+        continue;
+      }
       estimated_l_b_r_[topic] = Vec3d(msg->l_b_r[i].x, msg->l_b_r[i].y, msg->l_b_r[i].z);
       estimated_eul_b_r_deg_[topic] = Vec3d(msg->eul_b_r_deg[i].x,
                                               msg->eul_b_r_deg[i].y,
@@ -653,6 +713,8 @@ private:
   void radarCb(const sensor_msgs::PointCloud2ConstPtr& msg,
                const std::string& topic) {
     std::unique_lock<std::mutex> lk(mtx_);
+    rio::TimingLog::Scope timed(timing_, "radar_in", msg->header.stamp.toSec(),
+                                static_cast<long>(msg->width * msg->height));
 
     // Locate field offsets on first message for this topic
     auto& offs = field_offsets_[topic];
@@ -730,7 +792,9 @@ private:
     // are never blocked by the point cloud assembly.
     lk.unlock();
 
+    const auto t0 = rio::TimingLog::now();
     buildAndPublish(t_ref, radar_snap, snap_A, snap_B);
+    timing_.record("accumulate", t0, t_ref, static_cast<long>(radar_snap.size()));
   }
 
   // ---------------------------------------------------------------------------
@@ -801,7 +865,21 @@ private:
       if (include_covariance_ && !prefix.empty()) {
         const size_t i_scan = lowerIdx(odom_snap, scan.time);
         const size_t i_ref  = lowerIdx(odom_snap, t_ref);
-        const auto tc = intervalCovFromPrefix(odom_snap, prefix, i_scan, i_ref);
+        auto tc = intervalCovFromPrefix(odom_snap, prefix, i_scan, i_ref);
+        // Anchor term: the increments are re-anchored with zero velocity error,
+        // but the velocity error at the scan integrates into the relative
+        // position, rho += C_ref^T dv dt (right perturbation at the ref end).
+        const double dt = t_ref - scan.time;
+        const Mat3d C_ref = T_ref.block<3,3>(0,0);
+        tc.second.block<3,3>(3,3) += dt * dt * C_ref.transpose() * odom_snap[i_scan].cov_vel * C_ref;
+        // Vertical position random walk: the filter's measurement updates also
+        // move its vertical position, which the process-noise increments do not
+        // contain. Variance q^2 dt along the navigation-frame vertical, expressed
+        // in the ref frame like the anchor term.
+        if (traj_cov_vertical_density_ > 0.0) {
+          const Vec3d u = C_ref.row(2).transpose();
+          tc.second.block<3,3>(3,3) += traj_cov_vertical_density_ * traj_cov_vertical_density_ * dt * u * u.transpose();
+        }
         // tc.second is the right-perturbation covariance of T_{scan<-ref}
         // (the chain the prefix recursion builds, anchored at the ref end).
         // The point equation uses J(r_src) with the right perturbation of
@@ -810,7 +888,13 @@ private:
         // Sigma_needed = Ad(T) Sigma Ad(T)^T with T = tc.first (Monte-Carlo
         // verified).
         const Mat6d Ad_T = se3Adjoint(tc.first);
-        Sigma_xi = traj_cov_scale_ * (Ad_T * tc.second * Ad_T.transpose());
+        Sigma_xi = Ad_T * tc.second * Ad_T.transpose();
+        // Yaw-rate error carried over the interval (gyro-z bias error): fully
+        // correlated, so its rotation grows as dt, not sqrt(dt) as the
+        // independent increments do. Added about body z at the scan end, after
+        // the map, so it adds no lever-arm term to the translation.
+        Sigma_xi(2,2) += traj_cov_yaw_rate_sigma_ * traj_cov_yaw_rate_sigma_ * dt * dt;
+        Sigma_xi *= traj_cov_scale_;
       }
 
       // Per-radar noise parameters and extrinsic rotation (looked up once per scan)
@@ -1012,6 +1096,7 @@ private:
   // Dynamic extrinsics from x_rio /rio/state
   bool                                               use_estimated_extrinsics_ = false;
   std::vector<std::string>                           radar_topics_;
+  std::map<std::string, int>                         radar_id_;              // topic -> radar number N
   ros::Subscriber                                    sub_xrio_state_;
   mutable std::mutex                                 extrinsics_mutex_;
   std::map<std::string, Vec3d>                       estimated_l_b_r_;       // keyed by topic
@@ -1027,6 +1112,8 @@ private:
   std::map<std::string, double>                      radar_elevation_var_deg_;
   double      min_cov_eigenvalue_;
   double      traj_cov_scale_;
+  double      traj_cov_vertical_density_ = 0.0;  // [m/sqrt(s)]
+  double      traj_cov_yaw_rate_sigma_   = 0.0;  // [rad/s]
   std::string fusion_mode_;
   double      last_pub_time_ = -1e9;
 
@@ -1035,6 +1122,9 @@ private:
   std::vector<double>                    flat_pts_scratch_;
   std::vector<double>                    flat_covs_scratch_;
   std::vector<std::pair<Mat4d, Mat6d>>   prefix_scratch_;
+
+  // Wall-clock time per input scan and per accumulated cloud (count: scans in the snapshot)
+  rio::TimingLog timing_{"accumulator"};
 };
 
 }  // namespace radar_accumulator

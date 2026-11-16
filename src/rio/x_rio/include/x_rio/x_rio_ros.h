@@ -39,6 +39,7 @@
 
 #include <rio_utils/data_types.h>
 #include <rio_utils/simple_profiler.h>
+#include <rio_utils/timing_log.h>
 #include <radar_ego_velocity_estimator/radar_point_cloud.h>
 
 #include <radar_ego_velocity_estimator/radar_ego_velocity_estimator.h>
@@ -196,6 +197,7 @@ private:
   std::queue<std::pair<uint, geometry_msgs::TwistStamped>> queue_v_r_sim_;
 
   SimpleProfiler profiler_;
+  TimingLog timing_{"x_rio"};  // per IMU sample and per radar scan, wall clock
 
   BaroAltimeter baro_altimeter_;
   bool baro_initialized_ = false;

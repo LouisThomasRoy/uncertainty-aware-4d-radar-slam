@@ -42,6 +42,7 @@
 #include "radar_graph_slam/cov_aware_voxel_grid.hpp"
 #include "radar_ego_velocity_estimator.h"
 #include "rio_utils/radar_point_cloud.h"
+#include "rio_utils/timing_log.h"
 #include "utility_radar.h"
 
 using namespace std;
@@ -111,7 +112,6 @@ public:
     nh = getNodeHandle();
     private_nh = getPrivateNodeHandle();
 
-    initializeTransformation();
     initializeParams();
 
     points_sub = nh.subscribe(pointCloudTopic, 64, &PreprocessingNodelet::cloud_callback, this);
@@ -135,31 +135,6 @@ public:
   }
 
 private:
-  void initializeTransformation(){
-    livox_to_RGB = (cv::Mat_<double>(4,4) << 
-    -0.006878330000, -0.999969000000, 0.003857230000, 0.029164500000,  
-    -7.737180000000E-05, -0.003856790000, -0.999993000000, 0.045695200000,
-     0.999976000000, -0.006878580000, -5.084110000000E-05, -0.19018000000,
-    0,  0,  0,  1);
-    RGB_to_livox =livox_to_RGB.inv();
-    Thermal_to_RGB = (cv::Mat_<double>(4,4) <<
-    0.9999526089706319, 0.008963747151337641, -0.003798822163962599, 0.18106962419014,  
-    -0.008945181135788245, 0.9999481006917174, 0.004876439015823288, -0.04546324090016857,
-    0.00384233617405678, -0.004842226763999368, 0.999980894463835, 0.08046453079998771,
-    0,0,0,1);
-    Radar_to_Thermal = (cv::Mat_<double>(4,4) <<
-    0.999665,    0.00925436,  -0.0241851,  -0.0248342,
-    -0.00826999, 0.999146,    0.0404891,   0.0958317,
-    0.0245392,   -0.0402755,  0.998887,    0.0268037,
-    0,  0,  0,  1);
-    Change_Radarframe=(cv::Mat_<double>(4,4) <<
-    0,-1,0,0,
-    0,0,-1,0,
-    1,0,0,0,
-    0,0,0,1);
-    Radar_to_livox=RGB_to_livox*Thermal_to_RGB*Radar_to_Thermal*Change_Radarframe;
-    std::cout << "Radar_to_livox = "<< std::endl << " "  << Radar_to_livox << std::endl << std::endl;
-  }
   void initializeParams() {
     std::string downsample_method = private_nh.param<std::string>("downsample_method", "VOXELGRID");
     double downsample_resolution = private_nh.param<double>("downsample_resolution", 0.1);
@@ -327,7 +302,9 @@ private:
   }
 
   void cloud_callback(const sensor_msgs::PointCloud::ConstPtr&  eagle_msg) { // const pcl::PointCloud<PointT>& src_cloud_r
-    
+    rio::TimingLog::Scope timed(timing_, "cloud", eagle_msg->header.stamp.toSec(),
+                                static_cast<long>(eagle_msg->points.size()));
+
     RadarPointCloudType radarpoint_raw;
     PointT radarpoint_xyzi;
     pcl::PointCloud<RadarPointCloudType>::Ptr radarcloud_raw( new pcl::PointCloud<RadarPointCloudType> );
@@ -371,18 +348,15 @@ private:
         {
             if (eagle_msg->points[i].x == NAN || eagle_msg->points[i].y == NAN || eagle_msg->points[i].z == NAN) continue;
             if (eagle_msg->points[i].x == INFINITY || eagle_msg->points[i].y == INFINITY || eagle_msg->points[i].z == INFINITY) continue;
-            cv::Mat ptMat, dstMat;
-            ptMat = (cv::Mat_<double>(4, 1) << eagle_msg->points[i].x, eagle_msg->points[i].y, eagle_msg->points[i].z, 1);    
-            // Perform matrix multiplication and save as Mat_ for easy element access
-            dstMat= Radar_to_livox * ptMat;
-            radarpoint_raw.x = dstMat.at<double>(0,0);
-            radarpoint_raw.y = dstMat.at<double>(1,0);
-            radarpoint_raw.z = dstMat.at<double>(2,0);
+            // The accumulated cloud is already in the body frame; keep it there.
+            radarpoint_raw.x = eagle_msg->points[i].x;
+            radarpoint_raw.y = eagle_msg->points[i].y;
+            radarpoint_raw.z = eagle_msg->points[i].z;
             radarpoint_raw.intensity = eagle_msg->channels[idx_power].values[i];
             radarpoint_raw.doppler = eagle_msg->channels[idx_doppler].values[i];
-            radarpoint_xyzi.x = dstMat.at<double>(0,0);
-            radarpoint_xyzi.y = dstMat.at<double>(1,0);
-            radarpoint_xyzi.z = dstMat.at<double>(2,0);
+            radarpoint_xyzi.x = eagle_msg->points[i].x;
+            radarpoint_xyzi.y = eagle_msg->points[i].y;
+            radarpoint_xyzi.z = eagle_msg->points[i].z;
             radarpoint_xyzi.intensity = eagle_msg->channels[idx_power].values[i];
             radarpoint_xyzi.doppler = eagle_msg->channels[idx_doppler].values[i];
             if (has_cov_channels) {
@@ -665,6 +639,7 @@ private:
 
   void command_callback(const std_msgs::String& str_msg) {
     if (str_msg.data == "time") {
+      timing_.flush();
       std::sort(egovel_time.begin(), egovel_time.end());
       double median = egovel_time.at(size_t(egovel_time.size() / 2));
       cout << "Ego velocity time cost (median): " << median << endl;
@@ -712,8 +687,6 @@ private:
   pcl::Filter<PointT>::Ptr downsample_filter;
   pcl::Filter<PointT>::Ptr outlier_removal_filter;
 
-  cv::Mat Radar_to_livox; // Transform Radar point cloud to LiDAR Frame
-  cv::Mat Thermal_to_RGB,Radar_to_Thermal,RGB_to_livox,livox_to_RGB,Change_Radarframe;
   rio::RadarEgoVelocityEstimator estimator;
   ros::Publisher pub_twist, pub_inlier_pc2, pub_outlier_pc2, pc2_raw_pub;
 
@@ -726,6 +699,8 @@ private:
 
   ros::Subscriber command_sub;
   std::vector<double> egovel_time;
+  // Wall-clock time per radar scan (ego velocity, filtering, publish); count: input points
+  rio::TimingLog timing_{"preprocessing"};
 
   std::vector<Eigen::VectorXi> num_at_dist_vec;
 };

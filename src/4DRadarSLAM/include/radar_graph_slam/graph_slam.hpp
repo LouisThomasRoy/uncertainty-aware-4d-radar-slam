@@ -75,10 +75,29 @@ public:
    * @param v1  node1
    * @param v2  node2
    * @param relative_pose  relative pose between node1 and node2
-   * @param information_matrix  information matrix (it must be 6x6)
+   * @param information_matrix  information matrix (it must be 6x6), layout
+   *        [trans(0:2), rot(3:5)] with the rotation in RADIANS. It is rescaled to
+   *        g2o's error by to_g2o_se3_information().
    * @return registered edge
    */
   g2o::EdgeSE3* add_se3_edge(g2o::VertexSE3* v1, g2o::VertexSE3* v2, const Eigen::Isometry3d& relative_pose, const Eigen::MatrixXd& information_matrix);
+
+  /**
+   * @brief Map a [trans; rot(rad)] information matrix to g2o's EdgeSE3 error.
+   *
+   * g2o::EdgeSE3 and EdgeSE3Prior use toVectorMQT: the rotational error is the
+   * quaternion vector part, sin(|phi|/2) a ~= phi/2.  With e_g2o ~= S [rho; phi],
+   * S = diag(1,1,1, 1/2,1/2,1/2), the matching information is
+   *   Omega_g2o = S^-1 Omega S^-1   (rot-rot x4, trans-rot x2).
+   * Verified on g2o 2020.5.3 with a one-edge probe graph: without
+   * it the optimiser sees every rotational sigma doubled (NEES 3.75 instead of 6).
+   */
+  static Eigen::MatrixXd to_g2o_se3_information(const Eigen::MatrixXd& information_rad) {
+    Eigen::MatrixXd info = information_rad;
+    info.block(3, 0, 3, 6) *= 2.0;
+    info.block(0, 3, 6, 3) *= 2.0;
+    return info;
+  }
 
   /**
    * @brief add an edge between SE3 nodes (by vertex index).

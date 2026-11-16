@@ -190,19 +190,23 @@ void FastAPDGICP<PointSource, PointTarget>::update_correspondences(const Eigen::
     const auto& cov_A = source_covs_[i];
     const auto& cov_B = target_covs_[target_index];
     
-    // Distance between the sensor origin and the point
-    double dist = pt.getVector3fMap().template cast<double>().norm();
+    // Distance between the sensor origin and the point. The source point's
+    // model is evaluated in the source frame; the cost below rotates it into
+    // the target frame with trans.
+    const auto& pt_src = input_->at(i);
+    double dist = pt_src.getVector3fMap().template cast<double>().norm();
     double s_x = dist * distance_variance_ / 400; // 0.00215
     double s_y = dist * sin(azimuth_variance_ / 180 * M_PI); // 0.00873
     double s_z = dist * sin(elevation_variance_ / 180 * M_PI); // 0.01745
-    double elevation = atan2(sqrt(pt.x * pt.x + pt.y * pt.y), pt.z);
-    double azimuth = atan2(pt.y, pt.x);
+    double elevation = atan2(sqrt(pt_src.x * pt_src.x + pt_src.y * pt_src.y), pt_src.z);
+    double azimuth = atan2(pt_src.y, pt_src.x);
     Eigen::AngleAxisd pitchAngle(Eigen::AngleAxisd(elevation, Eigen::Vector3d::UnitY()));
     Eigen::AngleAxisd yawAngle(Eigen::AngleAxisd(azimuth, Eigen::Vector3d::UnitZ()));
     Eigen::Matrix3d R; // Rotation matrix
+    // Columns of R: elevation direction, azimuth direction, line of sight.
     R = yawAngle * pitchAngle;
     Eigen::Matrix3d S; // Scaling matix
-    S << s_x, 0.0, 0.0,   0.0, s_y, 0.0,   0.0, 0.0, s_z;
+    S << s_z, 0.0, 0.0,   0.0, s_y, 0.0,   0.0, 0.0, s_x;
     
     Eigen::Matrix3d A = R * S;
     Eigen::Matrix4d cov_dist_source = Eigen::Matrix4d::Zero();
@@ -242,9 +246,10 @@ void FastAPDGICP<PointSource, PointTarget>::update_correspondences(const Eigen::
     Eigen::AngleAxisd pitchAngle_t(Eigen::AngleAxisd(elevation_t, Eigen::Vector3d::UnitY()));
     Eigen::AngleAxisd yawAngle_t(Eigen::AngleAxisd(azimuth_t, Eigen::Vector3d::UnitZ()));
     Eigen::Matrix3d R_t;
+    // Columns of R_t: elevation direction, azimuth direction, line of sight.
     R_t = yawAngle_t * pitchAngle_t;
     Eigen::Matrix3d S_t;
-    S_t << s_x_t, 0.0, 0.0,   0.0, s_y_t, 0.0,   0.0, 0.0, s_z_t;
+    S_t << s_z_t, 0.0, 0.0,   0.0, s_y_t, 0.0,   0.0, 0.0, s_x_t;
     Eigen::Matrix3d A_t = R_t * S_t;
     Eigen::Matrix4d cov_dist_target = Eigen::Matrix4d::Zero();
     // If per-point covariances were precomputed, use them exclusively.

@@ -1,14 +1,14 @@
-# Uncertainty-Aware Scan Accumulation and Localizability-Weighted Pose Graph for Multi-Radar 4D Radar SLAM
+# Multi-4D-Radar SLAM with Uncertainty-Aware Scan Accumulation and Localizability-Weighted Pose-Graph Optimization
 
 > **Note on anonymity.** This repository accompanies a manuscript currently under double-blind
 > review (IEEE Robotics and Automation Letters). Author and institutional identity have been
 > withheld from the code, configuration files, and this README in accordance with the review
-> process. Please do not attempt to de-anonymize the authors. A full citation and links to the
-> released dataset will be added once the review process concludes.
+> process. Please do not attempt to de-anonymize the authors. A full citation will be added once
+> the review process concludes.
 
 ## Overview
 
-Automotive-grade 4D FMCW radar is inexpensive, weather-robust, and returns only a few hundred
+Automotive-grade 4D FMCW radar is inexpensive, weather-robust, and returns tens to a few hundred
 points per scan, which makes single-scan registration unreliable. This repository implements a
 4D radar SLAM system built around two ideas:
 
@@ -17,11 +17,10 @@ points per scan, which makes single-scan registration unreliable. This repositor
    of a radar-inertial EKF, compounded over the accumulation window by an adjoint recursion. The
    construction extends to any number of radars of differing orientation contributing to one
    cloud.
-2. **Localizability-weighted scan-matching covariance** — a per-scan localizability Hessian,
-   built from point surface normals, anisotropically scales the information matrix of each
-   scan-matching pose-graph edge, so that geometric degeneracy is expressed as a covariance the
-   global optimization can trade off against every other constraint, without a hand-chosen
-   degeneracy threshold.
+2. **Localizability-weighted scan-matching covariance** — a per-scan localizability matrix,
+   built from the local surface normals of the registered cloud, shapes the covariance of each
+   scan-matching pose-graph edge, so that each direction is weighted by how well the geometry
+   constrains it.
 
 The system is evaluated on the public HeRCULES and SNAIL Radar benchmarks and on the *Outdoors*
 dataset (multi-radar recordings released alongside this work — see below).
@@ -31,20 +30,20 @@ dataset (multi-radar recordings released alongside this work — see below).
 <p align="center">
   <img src="doc/pipeline.png" alt="System pipeline" width="640"/>
 </p>
+<p align="center"><em>Overview of the system (Fig. 2 of the paper).</em></p>
 
 Raw radar and IMU feed a Doppler-inertial EKF **(a)**, whose relative pose and covariance drive
 uncertainty-aware accumulation **(b)**. The accumulated cloud, carrying a per-point covariance, is
-registered scan-to-scan **(c)**, where a localizability Hessian anisotropically weights the
+registered scan-to-scan **(c)**, where a localizability matrix shapes the covariance of the
 resulting edge. Scan-matching edges, Doppler-inertial edges, and Scan-Context loop closures **(e)**
 are optimized in a g2o pose graph **(d)**.
-
-The per-point covariance that distinguishes this accumulation is illustrated below: (a) a uniform
-covariance, (b) the radar sensor noise model alone, and (c) the proposed model, which compounds the
-sensor term with the EKF trajectory covariance over the accumulation window.
 
 <p align="center">
   <img src="doc/accumulation_covariance.png" alt="Per-point covariance over an accumulated cloud" width="620"/>
 </p>
+<p align="center"><em>Per-point covariance ellipsoids over an accumulated cloud for (a) a uniform
+covariance, (b) the sensor noise model alone, and (c) the proposed model, which compounds the
+sensor term with the EKF trajectory covariance over the accumulation window (Fig. 1 of the paper).</em></p>
 
 ## Repository layout
 
@@ -60,91 +59,79 @@ sensor term with the EKF trajectory covariance over the accumulation window.
 | `src/barometer_bmp388` | Barometer message definitions, used only if `enable_barometer:=true` (disabled by default). |
 | `src/catkin_simple` | Build-system helper (unmodified upstream). |
 | `docker/` | ROS Noetic build environment (`Dockerfile`, `entrypoint.sh`) — the authoritative dependency list. |
+| `PARAMETERS.md` | Every parameter of the evaluated configuration, per platform (generated from the launch files). |
 
 ## Getting started
 
-The whole path from an empty machine to a running pipeline. Everything below assumes Docker; if
-you already run Ubuntu 20.04 with ROS Noetic natively, skip to [step 3](#3-build-the-workspace)
-and use the native dependency list instead.
+### 1. Prerequisites
 
-### 1. Clone the repository
+- Ubuntu 20.04 and [ROS Noetic](http://wiki.ros.org/noetic/Installation) (desktop-full: the launch files open RViz), **or**
+- Docker, which provides both (`docker/Dockerfile`, base image `osrf/ros:noetic-desktop-full`).
+
+### 2. Dependencies
+
+The Docker image installs all of them. For a native build:
 
 ```bash
-git clone https://anonymous.4open.science/r/uncertainty-aware-4d-radar-slam-58DD/ catkin_ws
+sudo apt-get install build-essential cmake git gfortran \
+    python3-catkin-tools python3-osrf-pycommon python3-rosdep python3-scipy python3-progressbar \
+    libeigen3-dev libyaml-cpp-dev libgoogle-perftools4 libgoogle-perftools-dev \
+    ros-noetic-libg2o ros-noetic-gtsam ros-noetic-geodesy ros-noetic-nmea-msgs \
+    ros-noetic-pcl-ros ros-noetic-cv-bridge ros-noetic-image-transport ros-noetic-nodelet
+export LIBRARY_PATH=/opt/ros/noetic/lib/x86_64-linux-gnu   # ros-noetic-gtsam's libraries (link step)
+```
+
+- `gfortran`: `radar_ego_velocity_estimator` compiles the bundled ODRPACK sources; `rosdep` does not install it.
+- `LIBRARY_PATH`: without it, `radar_graph_slam` fails to link with `cannot find -lgtsam_unstable`.
+- `rosdep install` prints `Cannot locate rosdep definition for [python-serial]` (`barometer_bmp388`, disabled by
+  default); `-r` continues past it.
+
+### 3. Download
+
+The repository is served at
+[anonymous.4open.science/r/uncertainty-aware-4d-radar-slam-58DD](https://anonymous.4open.science/r/uncertainty-aware-4d-radar-slam-58DD/).
+Download it as a ZIP from that page (it is not a git remote, so `git clone` does not work on it) and unpack it into
+a folder `catkin_ws`, so that `catkin_ws/` holds `docker/`, `doc/`, `src/` and this README:
+
+```bash
+mkdir catkin_ws
+unzip <downloaded zip> -d catkin_ws
+```
+
+### 4. Build
+
+With Docker (the workspace is bind-mounted, so host edits apply without rebuilding the image):
+
+```bash
 cd catkin_ws
-```
-
-### 2. Build and start the container
-
-The image carries ROS Noetic and every build dependency (`libg2o`, GTSAM, PCL, Eigen, `yaml-cpp`,
-tcmalloc). The workspace is bind-mounted rather than copied in, so edits on the host take effect
-immediately without rebuilding the image.
-
-```bash
 docker build -t radar-slam docker/
-```
-
-The pipeline launch files open RViz by default, so the container needs access to your X server:
-
-```bash
-xhost +local:docker            # once per login session
-
-docker run -it --rm \
-    --name radar-slam \
-    --net=host \
-    --env DISPLAY=$DISPLAY \
-    --volume /tmp/.X11-unix:/tmp/.X11-unix:rw \
-    --volume "$(pwd)":/catkin_ws \
-    --volume /path/to/datasets:/data:ro \
+xhost +local:docker
+docker run -it --rm --name radar-slam --net=host \
+    --env DISPLAY=$DISPLAY --volume /tmp/.X11-unix:/tmp/.X11-unix:rw \
+    --volume "$(pwd)":/catkin_ws --volume /path/to/datasets:/data:ro \
     radar-slam
 ```
 
-Replace `/path/to/datasets` with wherever you unpacked the sequences (see step 4); it appears
-inside the container as `/data`. To run without a display, drop the three X-related options and
-pass `enable_rviz:=false` when launching.
-
-### 3. Build the workspace
-
-Inside the container (or natively):
+Inside the container (or natively, from `catkin_ws`):
 
 ```bash
 cd /catkin_ws
 rosdep install --from-paths src --ignore-src -r -y
-catkin build
+catkin build -j2 -p1
 source devel/setup.bash
 ```
 
-On memory-constrained machines build with reduced parallelism — `catkin build -j2 -p1`. The
-registration and pose-graph translation units are heavy enough that a fully parallel build can
-exhaust available RAM and get the compiler killed.
+`-j2 -p1` limits memory: a fully parallel build can exhaust the RAM on the registration and pose-graph sources.
+Headless: drop the three X-related options and pass `enable_rviz:=false` when launching.
 
-Native builds need Ubuntu 20.04 + ROS Noetic with `python3-catkin-tools`, `ros-noetic-libg2o`,
-`ros-noetic-gtsam`, `ros-noetic-geodesy`, `ros-noetic-nmea-msgs`, `libyaml-cpp-dev`,
-`libgoogle-perftools4`, `gfortran`, PCL and Eigen3; `docker/Dockerfile` is the authoritative list.
+### 5. Data
 
-`gfortran` is easy to miss: `radar_ego_velocity_estimator` compiles the bundled ODRPACK sources
-(`src/odrpack/*.f`) and calls `enable_language(Fortran)`. That dependency is not declared in the
-package's `package.xml`, so `rosdep install` will not pull it in, and without it CMake fails with
-`No CMAKE_Fortran_COMPILER could be found` before any C++ is compiled.
+- ***Outdoors*** (three 4D radars, released with this work):
+  [10.5281/zenodo.22016545](https://doi.org/10.5281/zenodo.22016545).
+- **HeRCULES** and **SNAIL Radar**: from their publications. Their 4D radars face forward; the evaluation uses the
+  ARS548 stream of each (HeRCULES carries one ARS548 and a spinning radar, SNAIL Radar two 4D radars).
 
-Two further notes for native builds, both handled inside the container already:
-
-- If you install GTSAM from the `ros-noetic-gtsam` Debian package, its shared objects land in
-  `/opt/ros/noetic/lib/x86_64-linux-gnu`, which is not on the static linker's default search
-  path, and `radar_graph_slam` fails to link with `cannot find -lgtsam_unstable`. Export
-  `LIBRARY_PATH=/opt/ros/noetic/lib/x86_64-linux-gnu` before `catkin build`. (Runtime is fine —
-  ROS `setup.bash` already puts that directory on `LD_LIBRARY_PATH`.) Building GTSAM from source
-  into `/usr/local` avoids this instead.
-- `rosdep install` prints `Cannot locate rosdep definition for [python-serial]` for
-  `barometer_bmp388`. This is harmless — the key is the ROS 1 / Python 2 era spelling of
-  `python3-serial`, and the package is disabled by default (`enable_barometer:=false`). The `-r`
-  flag in the command above tells rosdep to continue past it.
-
-### 4. Get a dataset
-
-No rosbags are distributed in this repository. The multi-radar **Outdoors** dataset released with
-this work is on Zenodo: [10.5281/zenodo.21894059](https://doi.org/10.5281/zenodo.21894059).
-Download and unpack a sequence so that it looks like:
+Each sequence is one directory (HeRCULES and SNAIL Radar: `radar0_config.yaml` only):
 
 ```
 /path/to/datasets/Outdoors_Release/ditches/
@@ -155,89 +142,63 @@ Download and unpack a sequence so that it looks like:
 └── ground_truth.tum
 ```
 
-The HeRCULES and SNAIL Radar benchmarks are obtained from their own publications and carry a
-single forward-facing radar; their sequences follow the same per-sequence layout, with only
-`radar0_config.yaml`.
+### 6. Run
 
-### 5. Run the pipeline
-
-```bash
-roslaunch radar_graph_slam radar_online_rover.launch \
-    data_path:=/data/Outdoors_Release/ditches/
-```
-
-The trailing slash on `data_path` matters — it is concatenated directly with the bag and
-calibration filenames. RViz opens with the accumulated cloud, the estimated trajectory and the
-ground-truth path; the optimized trajectory is recorded to `<data_path>/result.bag` unless you
-pass `record:=false`.
-
-## The three pipeline configurations
-
-One launch file per dataset family, differing in radar count and per-sequence tuning. Each takes
-the same `data_path` argument:
+One launch file per platform. `data_path` (with the trailing slash) and `T_init` are required; `T_init` is the
+start-up standstill of the sequence, used for gyroscope calibration (values per sequence in
+[PARAMETERS.md](PARAMETERS.md)).
 
 ```bash
-# SNAIL Radar sequences
-roslaunch radar_graph_slam radar_online_snail.launch data_path:=/path/to/SNAIL/20240123_3/
-
-# HeRCULES sequences
-roslaunch radar_graph_slam radar_online_hercules.launch data_path:=/path/to/HeRCULES/Bridge01/
-
-# Outdoors dataset (multi-radar)
-roslaunch radar_graph_slam radar_online_rover.launch data_path:=/path/to/Outdoors_Release/ditches/
+# Outdoors (three radars)
+roslaunch radar_graph_slam radar_online_rover.launch    data_path:=/data/Outdoors_Release/ditches/ T_init:=1.9
+# HeRCULES
+roslaunch radar_graph_slam radar_online_hercules.launch data_path:=/data/HeRCULES/Sports01/ T_init:=1.6
+# SNAIL Radar
+roslaunch radar_graph_slam radar_online_snail.launch    data_path:=/data/SNAIL/20240113_3/ T_init:=11.0
 ```
 
-Each launch file opens with a **KEY SETTINGS** block collecting the parameters normally tuned per
-sequence (sequence path, replay rate, accumulation window, gyro-bias initialisation, loop-closure
-and localizability toggles, recording); the remaining arguments are grouped by pipeline stage
-below it.
+The bag is replayed at real time (`bag_rate` 1; faster replay drops clouds). RViz shows the accumulated cloud, the
+estimated trajectory and the ground truth.
 
-Each launch file runs the full online pipeline — raw bag → `x_rio` (Doppler EKF) →
-uncertainty-aware accumulation → `radar_graph_slam` scan matching and pose graph — and exposes
-arguments to reproduce the paper's ablations, e.g.:
+- The run is recorded to `<data_path>result.bag` (`record:=false` turns it off).
+- Every run writes the processing time of each stage to `timing_<module>.csv` in its ROS log directory
+  (`~/.ros/log/<run_id>/`; modules `x_rio`, `accumulator`, `preprocessing`, `scan_matching`, `graph`,
+  `loop_closure`; see `rio_utils/timing_log.h`).
 
-```bash
-# Disable the x_rio odometry edge, keep only scan-matching edges
-roslaunch radar_graph_slam radar_online_rover.launch enable_xrio_edge:=false
+### 7. Parameters and ablations
 
-# Covariance-Intersection fusion of x_rio + scan-matching odometry for accumulation
-roslaunch radar_graph_slam radar_online_rover.launch odometry_fusion_mode:=fused
+All parameters of the evaluated configuration are in the launch files and, per platform, in
+[PARAMETERS.md](PARAMETERS.md). Each launch file opens with a **KEY SETTINGS** block; the remaining arguments are
+grouped by pipeline stage. The scale κ of the scan-matching covariance is `sm_fitness_cov_scale` (one value per
+platform); the accumulation window is `accumulation_window`.
 
-# Legacy offline mode: pre-accumulated bag straight into scan matching
-roslaunch radar_graph_slam radar_online_rover.launch use_online_accumulation:=false
-```
-
-Passing `use_online_accumulation:=false` replays a pre-accumulated bag straight into the back
-end, which isolates the effect of the accumulation front end from the pose-graph back end (used
-in the ablation study) and makes back-end comparisons reproducible, since the front end is then
-frozen to identical recorded input on every run.
-
-## Datasets
-
-- **HeRCULES** and **SNAIL Radar** are public benchmarks; see the original publications for
-  access. Both carry a single forward-facing radar.
-- **Outdoors** (released with this work) is recorded from a platform carrying three 4D radars
-  (two side-facing, one forward-facing), spanning open terrain, vegetation, ditches, and a covered
-  indoor section. It is the multi-radar dataset supporting the accumulation study, since neither
-  public benchmark carries more than one radar. Available on Zenodo (anonymized record):
-  [10.5281/zenodo.21894059](https://doi.org/10.5281/zenodo.21894059).
-
-No rosbags are distributed in this repository, including the demo bags that normally ship with the
-upstream `x_rio` and `reve` packages — those remain available from the upstream projects linked
-under [Acknowledgments](#acknowledgments). The `dataset_dir` / `rosbag` arguments of the upstream
-demo launch files must be pointed at a bag you have downloaded.
+| Variant | Argument |
+|---|---|
+| Fitness-only scan-matching covariance (instead of the localizability matrix) | `localizability_mode:=iso` |
+| Registration with the sensor covariance only (no trajectory term) | `use_traj_cov:=false` |
+| Loop closure off | `enable_loop_closure:=false` |
+| Accumulation window [s] | `accumulation_window:=4.0` |
+| *Outdoors*, front radar only | `radar_topics:='["/radar2"]'` |
+| No x_rio odometry edge (scan-matching edges only) | `enable_xrio_edge:=false` |
+| Covariance-intersection fusion of x_rio and scan-matching odometry for accumulation | `odometry_fusion_mode:=fused` |
+| Pre-accumulated bag straight into scan matching (`radar_bag`) | `use_online_accumulation:=false` |
 
 ## Results (summary)
 
-Full tables and figures are in the paper. Headline numbers from the evaluation:
+From the conclusion of the paper:
 
-- Uncertainty-aware accumulation reduced scan-matching relative translation error by **67%** and
-  **73%** on the two sequences on which it was ablated.
-- The localizability-weighted edge covariance reduced absolute trajectory error by a further
-  **23%** on the longest sequence evaluated (8.5 km).
-- The system attains the lowest absolute trajectory error on **4 of 5 SNAIL Radar** sequences and
-  **2 of 4 HeRCULES** sequences against all baselines compared, while every one of the four
-  publicly available baselines diverges on at least one sequence.
+> The trajectory term makes the per-point covariance more consistent, lowering the normalized NEES of the
+> accumulated points from 3.39 to 1.59, but does not improve accuracy. With loop closure disabled, the
+> localizability covariance gives a lower relative translation error than a fitness-only covariance on 12 of 16
+> sequences. The lowest absolute trajectory error among the compared methods is attained on four of five SNAIL
+> Radar and one of four HeRCULES sequences, and on every sequence against the baselines executed here.
+
+<p align="center">
+  <img src="doc/nees_age.png" alt="Normalized NEES of the accumulated points against their age" width="620"/>
+</p>
+<p align="center"><em>Normalized NEES of the accumulated points against their age in the 2 s window, per
+benchmark, with the sensor model alone and with the trajectory term. A consistent covariance gives 1
+(Fig. 4 of the paper).</em></p>
 
 ## License
 
@@ -262,14 +223,17 @@ This work builds on the following open-source projects:
 - Scan Context place recognition (Kim & Kim, 2018)
 - g2o (Kümmerle et al., 2011)
 
+No rosbags are distributed in this repository, including the demo bags that normally ship with the
+upstream `x_rio` and `reve` packages — those remain available from the upstream projects above.
+
 ## Citation
 
 A full citation will be added once the manuscript is out of double-blind review. In the interim:
 
 ```bibtex
 @article{anonymous2026radarslam,
-  title   = {Uncertainty-Aware Scan Accumulation and Localizability-Weighted Pose Graph
-             for Multi-Radar 4D Radar SLAM},
+  title   = {Multi-4D-Radar SLAM with Uncertainty-Aware Scan Accumulation and
+             Localizability-Weighted Pose-Graph Optimization},
   author  = {Anonymous},
   note    = {Under double-blind review, IEEE Robotics and Automation Letters},
   year    = {2026}

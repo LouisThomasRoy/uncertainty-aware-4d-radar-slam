@@ -248,6 +248,18 @@ public:
   //! See resetDriftCovariance(). False reproduces the pre-2026-08 behaviour.
   void setDriftCovCarryBias(bool carry) { drift_cov_carry_bias_ = carry; }
 
+  /**
+   * @brief Gyro noise density [rad/sqrt(s)] per body axis for the increment
+   * covariance only (getDriftCovariance).
+   *
+   * The filter's noise_psd_w is a tuning value: it also sets the attitude gains,
+   * and lowering it degrades the filter. The increment covariance is used
+   * downstream as the uncertainty of the relative pose, so it takes the noise
+   * density of the relative attitude the filter actually achieves, calibrated
+   * once per IMU against ground truth. Zero (default) keeps noise_psd_w.
+   */
+  void setDriftGyroNoisePsd(const Vector3& psd) { drift_gyro_psd_ = psd; }
+
   //! Emit one [NIS] line per 3-DoF update for filter-consistency analysis.
   void setLogNis(bool on) { log_nis_ = on; }
 
@@ -437,6 +449,7 @@ protected:
   Matrix covariance_;
   Matrix drift_covariance_;  //!< process noise since last reset, see getDriftCovariance()
   bool   drift_cov_carry_bias_ = true;  //!< see resetDriftCovariance()
+  Vector3 drift_gyro_psd_ = Vector3::Zero();  //!< see setDriftGyroNoisePsd()
   bool   log_nis_ = false;              //!< emit [NIS] lines, see updateWithOutlierRejection()
 
   std::vector<std::shared_ptr<CloneBase>> clones_;

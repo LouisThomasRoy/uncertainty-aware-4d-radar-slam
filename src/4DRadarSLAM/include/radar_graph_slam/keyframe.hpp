@@ -74,6 +74,10 @@ public:
   // the fitness score published in the scan-matching odometry message.
   boost::optional<Eigen::Matrix<double,6,6>> odom_scan2scan_cov;
 
+  // Scan-matching odometry messages received since the previous keyframe, this
+  // one included (graph_edge_log only).
+  int n_odom_msgs = 0;
+
   // Localizability Hessian Λ = Σ L_iᵀ L_i accumulated between consecutive
   // keyframes via the source-covariance path (enable_localizability_info=true).
   // [trans(0:2), rot(3:5)] matching ROS pose.covariance layout.

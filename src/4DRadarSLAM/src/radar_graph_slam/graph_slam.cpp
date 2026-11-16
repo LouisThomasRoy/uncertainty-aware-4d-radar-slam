@@ -149,7 +149,7 @@ g2o::VertexPointXYZ* GraphSLAM::add_point_xyz_node(const Eigen::Vector3d& xyz) {
 g2o::EdgeSE3* GraphSLAM::add_se3_edge(g2o::VertexSE3* v1, g2o::VertexSE3* v2, const Eigen::Isometry3d& relative_pose, const Eigen::MatrixXd& information_matrix) {
   g2o::EdgeSE3* edge(new g2o::EdgeSE3());
   edge->setMeasurement(relative_pose);
-  edge->setInformation(information_matrix);
+  edge->setInformation(to_g2o_se3_information(information_matrix));
   edge->vertices()[0] = v1;
   edge->vertices()[1] = v2;
   graph->addEdge(edge);
@@ -179,7 +179,7 @@ Eigen::Isometry3d GraphSLAM::get_pose(int idx) const {
 g2o::EdgeSE3Prior* GraphSLAM::add_se3_prior_edge(g2o::VertexSE3* v_se3, const Eigen::Isometry3d& pose, const Eigen::MatrixXd& information_matrix) {
   g2o::EdgeSE3Prior* edge(new g2o::EdgeSE3Prior());
   edge->setMeasurement(pose);
-  edge->setInformation(information_matrix);
+  edge->setInformation(to_g2o_se3_information(information_matrix));
   edge->vertices()[0] = v_se3;
   graph->addEdge(edge);
 
