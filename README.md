@@ -1,6 +1,9 @@
 # Multi-4D-Radar SLAM with Uncertainty-Aware Scan Accumulation and Localizability-Weighted Pose-Graph Optimization
 
-**Authors:** Louis-Thomas Roy, Mohammed Shalaby, and James Richard Forbes
+**Authors:** Louis-Thomas Roy<sup>1</sup>, Mohammed Shalaby<sup>2</sup>, and James Richard Forbes<sup>1</sup>
+
+<sup>1</sup> [DECAR](https://www.decar.ca) (Dynamics, Estimation, and Control in Aerospace and Robotics), Department of
+Mechanical Engineering, McGill University, Montreal, Canada. <sup>2</sup> Provectus Robotics Solutions Inc., Ottawa, Canada.
 
 Accepted for publication in *IEEE Robotics and Automation Letters* (RA-L), December 2026. If you use this code,
 please cite the paper ([Citation](#citation)). The supplementary material of the paper is
@@ -92,7 +95,7 @@ export LIBRARY_PATH=/opt/ros/noetic/lib/x86_64-linux-gnu   # ros-noetic-gtsam's 
 Clone the repository into a folder `catkin_ws`, so that `catkin_ws/` holds `docker/`, `doc/`, `src/` and this README:
 
 ```bash
-git clone https://github.com/LouisThomasRoy/uncertainty-aware-4d-radar-slam.git catkin_ws
+git clone https://github.com/decargroup/uncertainty-aware-4d-radar-slam.git catkin_ws
 ```
 
 The upstream packages are included in the tree (no submodules). Alternatively, use *Code > Download ZIP* on the
@@ -207,6 +210,9 @@ benchmark, with the sensor model alone and with the trajectory term. A consisten
 (Fig. 4 of the paper).</em></p>
 
 ## License
+
+Copyright (C) 2026 DECAR, McGill University. The upstream packages under `src/` keep their authors' copyright and
+licence (table below).
 
 This repository is released under the **GNU General Public License v3.0** (see `LICENSE`), which
 applies to the combined work as it incorporates GPLv3 components (`x_rio`, `radar_graph_slam`).
