@@ -1,10 +1,10 @@
 # Multi-4D-Radar SLAM with Uncertainty-Aware Scan Accumulation and Localizability-Weighted Pose-Graph Optimization
 
-> **Note on anonymity.** This repository accompanies a manuscript currently under double-blind
-> review (IEEE Robotics and Automation Letters). Author and institutional identity have been
-> withheld from the code, configuration files, and this README in accordance with the review
-> process. Please do not attempt to de-anonymize the authors. A full citation will be added once
-> the review process concludes.
+**Authors:** Louis-Thomas Roy, Mohammed Shalaby, and James Richard Forbes
+
+Accepted for publication in *IEEE Robotics and Automation Letters* (RA-L), December 2026. If you use this code,
+please cite the paper ([Citation](#citation)). The supplementary material of the paper is
+[doc/supplementary_material.pdf](doc/supplementary_material.pdf).
 
 ## Overview
 
@@ -60,6 +60,7 @@ sensor term with the EKF trajectory covariance over the accumulation window (Fig
 | `src/catkin_simple` | Build-system helper (unmodified upstream). |
 | `docker/` | ROS Noetic build environment (`Dockerfile`, `entrypoint.sh`) — the authoritative dependency list. |
 | `PARAMETERS.md` | Every parameter of the evaluated configuration, per platform (generated from the launch files). |
+| `doc/supplementary_material.pdf` | Supplementary material of the paper (see [Supplementary material](#supplementary-material)). |
 
 ## Getting started
 
@@ -88,15 +89,14 @@ export LIBRARY_PATH=/opt/ros/noetic/lib/x86_64-linux-gnu   # ros-noetic-gtsam's 
 
 ### 3. Download
 
-The repository is served at
-[anonymous.4open.science/r/uncertainty-aware-4d-radar-slam-58DD](https://anonymous.4open.science/r/uncertainty-aware-4d-radar-slam-58DD/).
-Download it as a ZIP from that page (it is not a git remote, so `git clone` does not work on it) and unpack it into
-a folder `catkin_ws`, so that `catkin_ws/` holds `docker/`, `doc/`, `src/` and this README:
+Clone the repository into a folder `catkin_ws`, so that `catkin_ws/` holds `docker/`, `doc/`, `src/` and this README:
 
 ```bash
-mkdir catkin_ws
-unzip <downloaded zip> -d catkin_ws
+git clone https://github.com/LouisThomasRoy/uncertainty-aware-4d-radar-slam.git catkin_ws
 ```
+
+The upstream packages are included in the tree (no submodules). Alternatively, use *Code > Download ZIP* on the
+repository page and unpack the archive into `catkin_ws`.
 
 ### 4. Build
 
@@ -126,8 +126,9 @@ Headless: drop the three X-related options and pass `enable_rviz:=false` when la
 
 ### 5. Data
 
-- ***Outdoors*** (three 4D radars, released with this work):
-  [10.5281/zenodo.22016545](https://doi.org/10.5281/zenodo.22016545).
+- ***Outdoors*** (three 4D radars, released with this work): L.-T. Roy, M. Shalaby, and J. R. Forbes, *Outdoors: A
+  multi-radar 4D radar dataset*, Zenodo, 2026,
+  [doi:10.5281/zenodo.22016545](https://doi.org/10.5281/zenodo.22016545).
 - **HeRCULES** and **SNAIL Radar**: from their publications. Their 4D radars face forward; the evaluation uses the
   ARS548 stream of each (HeRCULES carries one ARS548 and a spinning radar, SNAIL Radar two 4D radars).
 
@@ -174,7 +175,7 @@ platform); the accumulation window is `accumulation_window`.
 
 | Variant | Argument |
 |---|---|
-| Fitness-only scan-matching covariance (instead of the localizability matrix) | `localizability_mode:=iso` |
+| Fitness-only scan-matching covariance (instead of the localizability matrix), with its own κ as in the paper's Table IV | `localizability_mode:=iso sm_fitness_cov_scale:=<κ_iso>` (κ_iso: 0.0096 *Outdoors*, 0.0025 HeRCULES, 0.0015 SNAIL Radar) |
 | Registration with the sensor covariance only (no trajectory term) | `use_traj_cov:=false` |
 | Loop closure off | `enable_loop_closure:=false` |
 | Accumulation window [s] | `accumulation_window:=4.0` |
@@ -182,6 +183,11 @@ platform); the accumulation window is `accumulation_window`.
 | No x_rio odometry edge (scan-matching edges only) | `enable_xrio_edge:=false` |
 | Covariance-intersection fusion of x_rio and scan-matching odometry for accumulation | `odometry_fusion_mode:=fused` |
 | Pre-accumulated bag straight into scan matching (`radar_bag`) | `use_online_accumulation:=false` |
+
+## Supplementary material
+
+[doc/supplementary_material.pdf](doc/supplementary_material.pdf): further ablations of the back end, the correlation
+between the two odometry edges, the effect of the radar set and the runtime per stage.
 
 ## Results (summary)
 
@@ -228,14 +234,27 @@ upstream `x_rio` and `reve` packages — those remain available from the upstrea
 
 ## Citation
 
-A full citation will be added once the manuscript is out of double-blind review. In the interim:
+The paper (the DOI will be added once IEEE assigns it):
 
 ```bibtex
-@article{anonymous2026radarslam,
+@article{roy2026radarslam,
   title   = {Multi-4D-Radar SLAM with Uncertainty-Aware Scan Accumulation and
              Localizability-Weighted Pose-Graph Optimization},
-  author  = {Anonymous},
-  note    = {Under double-blind review, IEEE Robotics and Automation Letters},
-  year    = {2026}
+  author  = {Roy, Louis-Thomas and Shalaby, Mohammed and Forbes, James Richard},
+  journal = {IEEE Robotics and Automation Letters},
+  year    = {2026},
+  note    = {Accepted December 2026, to appear}
+}
+```
+
+The *Outdoors* dataset:
+
+```bibtex
+@dataset{roy2026outdoors,
+  author    = {Roy, Louis-Thomas and Shalaby, Mohammed and Forbes, James Richard},
+  title     = {Outdoors: A Multi-Radar {4D} Radar Dataset},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.22016545}
 }
 ```
